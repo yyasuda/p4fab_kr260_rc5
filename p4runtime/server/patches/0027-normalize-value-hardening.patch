@@ -1,0 +1,150 @@
+--- a/src/target/p4info_normalize.rs
++++ b/src/target/p4info_normalize.rs
+@@ -21,6 +21,11 @@
+ 
+ const FIELD_MASK_OTHER_MATCH_TYPE: &str = "field_mask";
+ const OPTIONAL_MATCH_TYPE: &str = "OPTIONAL";
++// 08-5o-7: the five standard P4Runtime match types this Server's own P4Info
++// loader (src/target/p4info.rs's JsonMatchField / MatchType) recognizes.
++// Used only to validate an already-standard (non-field_mask) `matchType`
++// value here; this module still performs no conversion for any of them.
++const STANDARD_MATCH_TYPES: [&str; 5] = ["EXACT", "LPM", "TERNARY", "RANGE", "OPTIONAL"];
+ 
+ #[derive(Debug, Error)]
+ pub enum P4InfoNormalizeError {
+@@ -67,32 +72,70 @@
+                 .as_object_mut()
+                 .ok_or_else(|| P4InfoNormalizeError::Invalid(format!("table '{table_name}' has a non-object match field")))?;
+             let field_name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("<unknown>").to_string();
++
++            // 08-5o-7: presence is checked by key, independent of whether the
++            // value happens to parse as a string, so a field carrying both
++            // keys is always caught as a coexistence error below even if one
++            // of the two values is itself malformed (the type check on that
++            // value fires first and reports the more specific problem).
+             let has_match_type = obj.contains_key("matchType");
+-            let other_match_type = obj.get("otherMatchType").and_then(|v| v.as_str()).map(str::to_string);
++            let has_other_match_type = obj.contains_key("otherMatchType");
+ 
+-            match (has_match_type, other_match_type.as_deref()) {
+-                (true, None) => {
+-                    // Already a standard match type; leave untouched.
++            let match_type_str = match obj.get("matchType") {
++                None => None,
++                Some(Value::String(s)) => Some(s.clone()),
++                Some(_) => {
++                    return Err(P4InfoNormalizeError::Invalid(format!(
++                        "table '{table_name}' field '{field_name}' has a non-string matchType"
++                    )));
+                 }
+-                (false, None) => {
++            };
++            let other_match_type_str = match obj.get("otherMatchType") {
++                None => None,
++                Some(Value::String(s)) => Some(s.clone()),
++                Some(_) => {
+                     return Err(P4InfoNormalizeError::Invalid(format!(
+-                        "table '{table_name}' field '{field_name}' declares neither matchType nor otherMatchType"
++                        "table '{table_name}' field '{field_name}' has a non-string otherMatchType"
+                     )));
+                 }
+-                (true, Some(other)) => {
++            };
++
++            match (has_match_type, has_other_match_type) {
++                (true, true) => {
++                    let other = other_match_type_str.as_deref().unwrap_or("");
+                     return Err(P4InfoNormalizeError::Invalid(format!(
+                         "table '{table_name}' field '{field_name}' declares both matchType and otherMatchType ('{other}')"
+                     )));
+                 }
+-                (false, Some(FIELD_MASK_OTHER_MATCH_TYPE)) => {
+-                    obj.remove("otherMatchType");
+-                    obj.insert("matchType".to_string(), Value::String(OPTIONAL_MATCH_TYPE.to_string()));
+-                    converted += 1;
++                (false, false) => {
++                    return Err(P4InfoNormalizeError::Invalid(format!(
++                        "table '{table_name}' field '{field_name}' declares neither matchType nor otherMatchType"
++                    )));
+                 }
+-                (false, Some(_other)) => {
+-                    // A vendor extension other than field_mask: not ours to
+-                    // interpret, leave it exactly as VNP4 produced it.
++                (true, false) => {
++                    // Already a standard match type; must be one this
++                    // Server's own P4Info loader recognizes, or it would be
++                    // silently passed through here only to fail obscurely
++                    // (or not at all) further down the pipeline.
++                    let match_type = match_type_str.as_deref().unwrap_or("");
++                    if !STANDARD_MATCH_TYPES.contains(&match_type) {
++                        return Err(P4InfoNormalizeError::Invalid(format!(
++                            "table '{table_name}' field '{field_name}' has an unrecognized matchType '{match_type}'"
++                        )));
++                    }
+                 }
++                (false, true) => match other_match_type_str.as_deref() {
++                    Some(FIELD_MASK_OTHER_MATCH_TYPE) => {
++                        obj.remove("otherMatchType");
++                        obj.insert("matchType".to_string(), Value::String(OPTIONAL_MATCH_TYPE.to_string()));
++                        converted += 1;
++                    }
++                    Some(_other) => {
++                        // A vendor extension other than field_mask: not ours
++                        // to interpret, leave it exactly as VNP4 produced it.
++                    }
++                    None => unreachable!("has_other_match_type implies Some by construction above"),
++                },
+             }
+         }
+     }
+@@ -208,6 +251,50 @@
+     }
+ 
+     #[test]
++    fn non_string_match_type_is_rejected() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16, "matchType": 1}
++        ]))]});
++        assert!(normalize_value(&mut root).is_err());
++    }
++
++    #[test]
++    fn non_string_other_match_type_is_rejected() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16, "otherMatchType": ["field_mask"]}
++        ]))]});
++        assert!(normalize_value(&mut root).is_err());
++    }
++
++    #[test]
++    fn null_match_type_is_rejected() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16, "matchType": null}
++        ]))]});
++        assert!(normalize_value(&mut root).is_err());
++    }
++
++    #[test]
++    fn unrecognized_match_type_value_is_rejected() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16, "matchType": "BOGUS"}
++        ]))]});
++        assert!(normalize_value(&mut root).is_err());
++    }
++
++    #[test]
++    fn coexistence_is_rejected_even_when_other_match_type_value_is_malformed() {
++        // A field with both keys present must be caught as a coexistence
++        // error, not silently accepted via the "matchType only" branch just
++        // because the otherMatchType value failed to parse as a string.
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16, "matchType": "EXACT", "otherMatchType": 1}
++        ]))]});
++        let err = normalize_value(&mut root).unwrap_err();
++        assert!(err.to_string().contains("non-string otherMatchType"));
++    }
++
++    #[test]
+     fn missing_tables_array_is_rejected() {
+         let mut root = json!({"notTables": []});
+         assert!(normalize_value(&mut root).is_err());

@@ -1,0 +1,235 @@
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -43,10 +43,19 @@ fn width_mask(bitwidth: u32) -> Vec<u8> {
+     value
+ }
+ 
++// 08-5o-3c: this used to additionally require value.len() to exactly equal
++// bitwidth.div_ceil(8), rejecting the shorter canonical encodings that the
++// P4Runtime spec's Bytestrings section explicitly allows (e.g. bit<32> value 0
++// encoded as a single `\x00` byte, not a full 4-byte string -- see
++// docs/v1/P4Runtime-Spec.adoc, "Examples of Valid Bytestring Encoding"). That
++// extra check was a Server-side spec non-conformance, not a client bug: it
++// could reject any match field whose numeric value happens to need fewer
++// bytes than the field's declared bitwidth, observed in 08-5o-3b for LPM
++// prefix lengths 1-2 and reproducible for Exact/Ternary/Range/Optional values
++// too. normalize_value() already implements the spec's actual length rule
++// (1..=required_bytes, overflow-checked), so this now delegates to it
++// directly instead of pre-rejecting valid canonical encodings.
+ fn normalize_field_value(value: &[u8], bitwidth: u32, kind: &str) -> Result<Vec<u8>, TableError> {
+-    if value.len() != bitwidth.div_ceil(8) as usize {
+-        return Err(TableError::InvalidArgument(format!("{} length {} does not match {} bits", kind, value.len(), bitwidth)));
+-    }
+     normalize_value(value, bitwidth, kind)
+ }
+ 
+@@ -132,6 +141,46 @@ impl Table {
+         self.schema.match_field_list.values().any(|f| !matches!(f.match_type, crate::target::program::MatchType::Exact | crate::target::program::MatchType::Lpm))
+     }
+ 
++    // 08-5o-3c: for a table whose only priority-relevant field is a single LPM match
++    // field (needs_priority() == false), the driver priority must depend on the
++    // supplied prefix length so that the longest matching prefix always wins on real
++    // STCAM hardware (PG319: lowest driver priority wins; the hardware has no LPM
++    // awareness of its own -- confirmed on real KR260 hardware in 08-5o-3c, see
++    // p4fab-builds/08-5o-3c-stcam-lpm-priority-correction/RESULT.md). Returns the LPM
++    // field's bitwidth (the value needed by the caller to turn a prefix length into a
++    // driver priority as `width - prefix_len`), or None if this table's configuration
++    // has not been empirically validated for this correction, in which case the
++    // pre-existing driver_priority = 0 behavior is left unchanged.
++    //
++    // This is deliberately scoped to exactly what 08-5o-3c measured on real hardware:
++    // STCAM mode, num_masks == 8, a single LPM match field no wider than 32 bits. Real
++    // packet testing showed the STCAM priority field for that configuration is 6 bits
++    // wide (driver priority 0-63), not the clog2(NumMasks) = 3 bits that
++    // priority_width_bits() assumes below for STCAM -- that formula was carried over
++    // from the TCAM case by documentation analogy and was never independently
++    // confirmed against real STCAM hardware. A priority value at or beyond the true
++    // field width silently wraps (confirmed: priority 64 behaved as priority 0 and let
++    // a shorter prefix win), so generalizing either formula to a configuration this
++    // round did not test (a different num_masks, or a wider LPM field) risks the same
++    // silent wraparound. Extending this correction to other configurations requires
++    // its own real-hardware confirmation (a new VNP4 build), which is out of scope
++    // here.
++    const LPM_PRIORITY_VALIDATED_NUM_MASKS: u8 = 8;
++    const LPM_PRIORITY_VALIDATED_MAX_FIELD_BITS: u32 = 32;
++
++    fn lpm_priority_field_width(&self) -> Option<u32> {
++        const TABLE_MODE_STCAM: u32 = 1;
++        if self.schema.config.mode != TABLE_MODE_STCAM { return None; }
++        if self.schema.config.cam_config.num_masks != Self::LPM_PRIORITY_VALIDATED_NUM_MASKS { return None; }
++        let mut lpm_fields = self.schema.match_field_list.values()
++            .filter(|f| matches!(f.match_type, crate::target::program::MatchType::Lpm));
++        let field = lpm_fields.next()?;
++        if lpm_fields.next().is_some() { return None; }
++        let width = u32::try_from(field.bitwidth).ok()?;
++        if width == 0 || width > Self::LPM_PRIORITY_VALIDATED_MAX_FIELD_BITS { return None; }
++        Some(width)
++    }
++
+     // Smallest number of bits that can represent values 0..=(n-1), i.e. ceil(log2(n)).
+     fn clog2(n: u32) -> u32 {
+         if n <= 1 { 0 } else { 32 - (n - 1).leading_zeros() }
+@@ -395,6 +444,7 @@ impl Table {
+             }
+         }
+         let mut supplied: HashMap<u32, (Vec<u8>, Vec<u8>)> = HashMap::new();
++        let mut lpm_prefix_len: Option<u32> = None;
+         for field_match in matches {
+             let field_schema = self.schema.match_field_list.get(&field_match.field_id)
+                 .ok_or_else(|| TableError::InvalidArgument(format!("unknown match field ID {}", field_match.field_id)))?;
+@@ -410,6 +460,7 @@ impl Table {
+                 },
+                 (crate::target::program::MatchType::Lpm, Some(Lpm(v))) => {
+                     if v.prefix_len <= 0 || v.prefix_len as u32 > width { return Err(TableError::InvalidArgument("invalid LPM prefix length".into())); }
++                    lpm_prefix_len = Some(v.prefix_len as u32);
+                     let key = normalize_field_value(&v.value, width, "LPM value")?; let mut mask = vec![0u8; width.div_ceil(8) as usize];
+                     for bit in 0..v.prefix_len as u32 { let p = mask.len() as u32 * 8 - width + bit; mask[(p/8) as usize] |= 1 << (7-p%8); } (key, mask)
+                 },
+@@ -438,6 +489,17 @@ impl Table {
+         let key = pack_lsb_aligned(&value_parts, self.schema.config.key_size_bits)?;
+         let mask = if self.masked() { pack_lsb_aligned(&mask_parts, self.schema.config.key_size_bits)? } else { Vec::new() };
+         let driver_priority = self.validate_priority(priority)?;
++        // 08-5o-3c: for a table in the validated STCAM/num_masks=8/single-LPM-field
++        // scope (see lpm_priority_field_width()), derive the driver priority from the
++        // supplied prefix length instead of the fixed 0 that validate_priority()
++        // returns for Exact/LPM-only tables, so the longest matching prefix always
++        // wins. A prefix length omitted from this request (the P4Runtime "don't care"
++        // / wildcard encoding) is treated as prefix_len 0, i.e. the lowest-specificity,
++        // highest-driver-priority catch-all.
++        let driver_priority = match self.lpm_priority_field_width() {
++            Some(width) => width - lpm_prefix_len.unwrap_or(0),
++            None => driver_priority,
++        };
+         let mut identity = key.clone(); identity.extend_from_slice(&mask); identity.extend_from_slice(&priority.to_be_bytes());
+         Ok(Some(PreparedMatch { key, mask, identity, driver_priority }))
+     }
+@@ -592,6 +654,29 @@ mod tests {
+         (table, driver)
+     }
+ 
++    // 08-5o-3c: a single-LPM-field STCAM table with an explicit num_masks, used to
++    // exercise lpm_priority_field_width()'s validated-scope guard.
++    fn stcam_lpm_table(num_masks: u8, field_bitwidth: i32) -> (Table, Arc<MockDriver>) {
++        let (mut table, driver) = test_table();
++        table.schema.config.mode = 1; // TABLE_MODE_STCAM
++        table.schema.config.cam_config.num_masks = num_masks;
++        table.schema.config.key_size_bits = u32::try_from(field_bitwidth).unwrap();
++        {
++            let field = table.schema.match_field_list.values_mut().next().unwrap();
++            field.match_type = crate::target::program::MatchType::Lpm;
++            field.bitwidth = field_bitwidth;
++        }
++        driver.0.lock().unwrap().key_bytes = (field_bitwidth as usize).div_ceil(8);
++        (table, driver)
++    }
++
++    fn lpm_match(field_id: u32, value: Vec<u8>, prefix_len: i32) -> FieldMatch {
++        FieldMatch {
++            field_id,
++            field_match_type: Some(FieldMatchType::Lpm(p4runtime::p4::v1::field_match::Lpm { value, prefix_len })),
++        }
++    }
++
+     fn ternary_entry(value: [u8; 6], mask: [u8; 6], priority: i32) -> TableEntry {
+         let mut result = entry(value, &[1]);
+         result.r#match[0].field_match_type = Some(FieldMatchType::Ternary(p4runtime::p4::v1::field_match::Ternary { value: value.to_vec(), mask: mask.to_vec() }));
+@@ -663,6 +748,19 @@ mod tests {
+         assert_eq!(normalize_value(&[0x01, 0xff], 9, "parameter").unwrap(), vec![0x01, 0xff]);
+     }
+ 
++    // 08-5o-3c: P4Runtime-Spec.adoc's Bytestrings section explicitly allows the shorter
++    // canonical encoding (e.g. bit<32> value 0 as a single `\x00` byte); a match field
++    // value must accept it the same way an action parameter already does, not demand the
++    // full declared-width byte count.
++    #[test]
++    fn normalize_field_value_accepts_canonical_short_encoding() {
++        assert_eq!(normalize_field_value(&[0x00], 32, "LPM value").unwrap(), vec![0, 0, 0, 0]);
++        assert_eq!(normalize_field_value(&[0x63], 32, "LPM value").unwrap(), vec![0, 0, 0, 0x63]);
++        assert_eq!(normalize_field_value(&[0, 0, 0, 0x63], 32, "LPM value").unwrap(), vec![0, 0, 0, 0x63]);
++        assert!(normalize_field_value(&[], 32, "LPM value").is_err());
++        assert!(normalize_field_value(&[0, 0, 0, 0, 0x63], 32, "LPM value").is_err());
++    }
++
+     #[test]
+     fn rejects_values_outside_parameter_width() {
+         assert!(normalize_value(&[0x02, 0x00], 9, "parameter").is_err());
+@@ -842,6 +940,50 @@ mod tests {
+         assert_eq!(matched.key, [0xaa, 0xbb, 0xc0, 0, 0, 0]);
+     }
+ 
++    // 08-5o-3c: real-hardware testing (p4fab-builds/08-5o-3c-stcam-lpm-priority-correction)
++    // confirmed that on STCAM, driver priority (lowest wins) has no LPM awareness of its
++    // own, so a table whose only priority-relevant field is LPM must derive the driver
++    // priority from the supplied prefix length -- longest prefix (highest prefix_len) must
++    // map to the lowest driver priority so it always wins ties with shorter prefixes, and
++    // an omitted LPM field (the P4Runtime wildcard encoding) must map to the highest driver
++    // priority (prefix_len 0), i.e. the least specific, catch-all entry.
++    #[test]
++    fn stcam_lpm_priority_derived_from_prefix_length() {
++        let (table, _) = stcam_lpm_table(8, 32);
++        let longest = table.prepare_match(&[lpm_match(1, vec![0x0a, 0x01, 0x02, 0x03], 32)], 0, true).unwrap().unwrap();
++        assert_eq!(longest.driver_priority, 0);
++        let mid = table.prepare_match(&[lpm_match(1, vec![0x0a, 0x01, 0x02, 0x00], 24)], 0, true).unwrap().unwrap();
++        assert_eq!(mid.driver_priority, 8);
++        let shortest = table.prepare_match(&[lpm_match(1, vec![0x0a, 0x00, 0x00, 0x00], 8)], 0, true).unwrap().unwrap();
++        assert_eq!(shortest.driver_priority, 24);
++        // omitted LPM field == P4Runtime "don't care" wildcard == prefix_len 0 == the
++        // least specific entry, so it must get the highest (losing) driver priority.
++        let wildcard = table.prepare_match(&[], 0, true).unwrap().unwrap();
++        assert_eq!(wildcard.driver_priority, 32);
++    }
++
++    // The explicit client priority for an Exact/LPM-only table must still be validated
++    // as 0 (P4Runtime-facing semantics unchanged); only the internal driver_priority
++    // passed to the hardware differs by prefix length.
++    #[test]
++    fn stcam_lpm_rejects_nonzero_client_priority() {
++        let (table, _) = stcam_lpm_table(8, 32);
++        assert!(matches!(
++            table.prepare_match(&[lpm_match(1, vec![0x0a, 0x00, 0x00, 0x00], 8)], 1, true),
++            Err(TableError::InvalidArgument(_))
++        ));
++    }
++
++    // Configurations outside what 08-5o-3c empirically validated on real hardware (a
++    // different num_masks, here) must keep the pre-existing driver_priority = 0
++    // behavior rather than risk an unconfirmed priority-width assumption.
++    #[test]
++    fn stcam_lpm_priority_unvalidated_num_masks_keeps_zero() {
++        let (table, _) = stcam_lpm_table(4, 32);
++        let matched = table.prepare_match(&[lpm_match(1, vec![0x0a, 0x01, 0x02, 0x03], 32)], 0, true).unwrap().unwrap();
++        assert_eq!(matched.driver_priority, 0);
++    }
++
+     #[test]
+     fn range_uses_low_as_key_and_high_as_driver_mask() {
+         let (table, _) = masked_table(crate::target::program::MatchType::Range, "48r");
+@@ -1007,8 +1149,13 @@ mod tests {
+     #[test]
+     fn invalid_key_parameter_width_and_priority_are_rejected() {
+         let (mut table, _) = test_table();
++        // 08-5o-3c: a value one byte *shorter* than the declared field width is a
++        // legal P4Runtime canonical encoding (see normalize_field_value_accepts_
++        // canonical_short_encoding), so invalid width is exercised here with a value
++        // one byte *longer* instead, which stays invalid under normalize_value's
++        // value.len() > required_bytes check.
+         let mut bad = entry([2, 0, 0, 0, 2, 1], &[1]);
+-        if let FieldMatchType::Exact(exact) = bad.r#match[0].field_match_type.as_mut().unwrap() { exact.value.pop(); }
++        if let FieldMatchType::Exact(exact) = bad.r#match[0].field_match_type.as_mut().unwrap() { exact.value.push(0); }
+         assert!(matches!(table.insert(bad), Err(TableError::InvalidArgument(_))));
+         assert!(matches!(table.insert(entry([2, 0, 0, 0, 2, 1], &[2, 0])), Err(TableError::InvalidArgument(_))));
+         let mut bad = entry([2, 0, 0, 0, 2, 1], &[1]);
+@@ -1083,8 +1230,10 @@ mod tests {
+         let bad = TableEntry { table_id: 34371721, r#match: duplicate, ..Default::default() };
+         assert!(matches!(table.read_filtered(&bad), Err(TableError::InvalidArgument(message)) if message.contains("duplicate")));
+ 
++        // 08-5o-3c: see the identical note in invalid_key_parameter_width_and_priority_
++        // are_rejected -- a one-byte-shorter value is now a legal canonical encoding.
+         let mut bad_width = entry([2, 0, 0, 0, 2, 1], &[0]).r#match;
+-        if let FieldMatchType::Exact(exact) = bad_width[0].field_match_type.as_mut().unwrap() { exact.value.pop(); }
++        if let FieldMatchType::Exact(exact) = bad_width[0].field_match_type.as_mut().unwrap() { exact.value.push(0); }
+         let bad = TableEntry { table_id: 34371721, r#match: bad_width, ..Default::default() };
+         assert!(matches!(table.read_filtered(&bad), Err(TableError::InvalidArgument(_))));
+ 

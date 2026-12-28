@@ -1,0 +1,141 @@
+From: P4Fab KR260 development
+Subject: [PATCH] target: parse VNP4 scalar field tuples
+
+VNP4 2.5 emits five-element tuples for header and metadata fields, but
+compiler-generated scalars_t fields use the original three-element
+name/width/signed tuple.  Preserve validation of the extended tuple while
+accepting and validating the scalar form used by Register temporaries.
+
+diff --git a/src/target/program/field.rs b/src/target/program/field.rs
+index 3874e0b..0ccd050 100644
+--- a/src/target/program/field.rs
++++ b/src/target/program/field.rs
+@@ -24,9 +24,9 @@ impl<'de> Deserialize<'de> for Field {
+             .ok_or_else(|| D::Error::custom("field name must be a string"))?
+             .to_string();
+ 
+-        if values.len() != 5 {
++        if values.len() != 3 && values.len() != 5 {
+             return Err(D::Error::custom(format!(
+-                "VNP4 2.5 field '{name}' must contain 5 elements, got {}",
++                "VNP4 2.5 field '{name}' must contain 3 or 5 elements, got {}",
+                 values.len()
+             )));
+         }
+@@ -46,42 +46,44 @@ impl<'de> Deserialize<'de> for Field {
+             .as_bool()
+             .ok_or_else(|| D::Error::custom(format!("field '{name}' signed flag must be a boolean")))?;
+ 
+-        values[3].as_bool().ok_or_else(|| {
+-            D::Error::custom(format!("field '{name}' fourth element must be a boolean"))
+-        })?;
+-
+-        let descriptor = values[4].as_object().ok_or_else(|| {
+-            D::Error::custom(format!("field '{name}' descriptor must be an object"))
+-        })?;
+-        let has_type = match descriptor.get("type") {
+-            Some(value) => {
+-                let type_name = value.as_str().ok_or_else(|| {
+-                    D::Error::custom(format!("field '{name}' descriptor type must be a string"))
+-                })?;
+-                if type_name.starts_with("varbit<") {
+-                    return Err(D::Error::custom(format!(
+-                        "unsupported variable-width field '{name}'"
+-                    )));
++        if values.len() == 5 {
++            values[3].as_bool().ok_or_else(|| {
++                D::Error::custom(format!("field '{name}' fourth element must be a boolean"))
++            })?;
++
++            let descriptor = values[4].as_object().ok_or_else(|| {
++                D::Error::custom(format!("field '{name}' descriptor must be an object"))
++            })?;
++            let has_type = match descriptor.get("type") {
++                Some(value) => {
++                    let type_name = value.as_str().ok_or_else(|| {
++                        D::Error::custom(format!("field '{name}' descriptor type must be a string"))
++                    })?;
++                    if type_name.starts_with("varbit<") {
++                        return Err(D::Error::custom(format!(
++                            "unsupported variable-width field '{name}'"
++                        )));
++                    }
++                    true
+                 }
+-                true
+-            }
+-            None => false,
+-        };
+-        let has_padding = match descriptor.get("padding") {
+-            Some(value) => {
+-                value.as_bool().ok_or_else(|| {
+-                    D::Error::custom(format!(
+-                        "field '{name}' descriptor padding flag must be a boolean"
+-                    ))
+-                })?;
+-                true
++                None => false,
++            };
++            let has_padding = match descriptor.get("padding") {
++                Some(value) => {
++                    value.as_bool().ok_or_else(|| {
++                        D::Error::custom(format!(
++                            "field '{name}' descriptor padding flag must be a boolean"
++                        ))
++                    })?;
++                    true
++                }
++                None => false,
++            };
++            if !has_type && !has_padding {
++                return Err(D::Error::custom(format!(
++                    "field '{name}' descriptor must contain a string type or boolean padding flag"
++                )));
+             }
+-            None => false,
+-        };
+-        if !has_type && !has_padding {
+-            return Err(D::Error::custom(format!(
+-                "field '{name}' descriptor must contain a string type or boolean padding flag"
+-            )));
+         }
+ 
+         Ok(Field { name, bitwidth, signed })
+@@ -138,8 +140,8 @@ mod tests {
+ 
+     #[test]
+     fn rejects_invalid_element_count_and_types() {
+-        let count = serde_json::from_value::<Field>(json!(["data", 32, false])).unwrap_err();
+-        assert!(count.to_string().contains("must contain 5 elements"));
++        let count = serde_json::from_value::<Field>(json!(["data", 32, false, false])).unwrap_err();
++        assert!(count.to_string().contains("must contain 3 or 5 elements"));
+ 
+         let fourth = serde_json::from_value::<Field>(
+             json!(["data", 32, false, "false", {"type": "bit<32>"}]),
+@@ -152,6 +154,26 @@ mod tests {
+         assert!(descriptor.to_string().contains("descriptor must be an object"));
+     }
+ 
++    #[test]
++    fn deserializes_vnp4_2_5_scalar_field() {
++        let field: Field = serde_json::from_value(json!(["scalar_value_0", 13, false])).unwrap();
++        assert_eq!(field.name, "scalar_value_0");
++        assert_eq!(field.bitwidth, 13);
++        assert!(!field.signed);
++    }
++
++    #[test]
++    fn rejects_malformed_scalar_field() {
++        let name = serde_json::from_value::<Field>(json!([7, 13, false])).unwrap_err();
++        assert!(name.to_string().contains("field name must be a string"));
++
++        let width = serde_json::from_value::<Field>(json!(["scalar", 0, false])).unwrap_err();
++        assert!(width.to_string().contains("field 'scalar' has invalid bitwidth"));
++
++        let signed = serde_json::from_value::<Field>(json!(["scalar", 13, "false"])).unwrap_err();
++        assert!(signed.to_string().contains("signed flag must be a boolean"));
++    }
++
+     #[test]
+     fn keeps_three_element_serialization() {
+         let field = Field {

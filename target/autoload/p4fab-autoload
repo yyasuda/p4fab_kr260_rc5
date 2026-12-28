@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Load the installed P4Fab runtime package and start its P4Runtime Server after a boot.
+#
+#   p4fab-autoload status      mode, settings and what happened in this boot (changes nothing)
+#   p4fab-autoload automatic   from the next boot on: load the package and Server that run now
+#   p4fab-autoload manual      from the next boot on: do nothing (default)
+#   p4fab-autoload run         do now what Automatic does, once
+#   p4fab-autoload uninstall   remove p4fab-autoload; packages and the running Server stay
+#   p4fab-autoload boot        for p4fab-autoload.service only
+#
+# The load itself is install_runtime_remote.sh, the same file that the Host installers run.
+# Nothing is tried twice, nothing watches the Server, and no PL address is read here.
+set -euo pipefail
+readonly R=
+readonly lib=$R/usr/lib/p4fab-autoload conf=$R/etc/p4fab-autoload units=$R/etc/systemd/system
+readonly settings=$conf/settings.env flag=$conf/automatic off=$R/boot/firmware/p4fab-autoload-off
+readonly run=$R/run/p4fab-autoload load=$R/run/p4fab-runtime/load.env lock=$R/run/lock/p4fab-runtime.lock
+readonly net=$R/sys/class/net
+readonly keys=(user package_id package_sums_sha256 server_sha256 server_config_sha256 grpc_addr mgmt_iface installer_sha256)
+
+die() { reason=$*; echo "p4fab-autoload: $*" >&2; exit 1; }
+need_root() { [[ $EUID == 0 ]] || die "run with sudo"; }
+get() { sed -n "s/^$1=//p" "$2" 2>/dev/null; }
+sha() { sha256sum < "$1" 2>/dev/null | cut -d' ' -f1; }
+kernel() { get kernel_release "$lib/platform-compatibility.env"; }
+boot_id() { cat /proc/sys/kernel/random/boot_id; }
+installer_sha() { cat "$lib"/{install_runtime_remote.sh,verify_platform_contract.py,platform-compatibility.env} | sha256sum | cut -d' ' -f1; }
+runtime_root() { local h; h=$(getent passwd "$1" | cut -d: -f6); [[ -n $h ]] || die "no user $1"; echo "$R$h/p4fab-runtime"; }
+
+# A setting must have the form that the installer accepts; the file belongs to root.
+valid() {
+  case $1 in
+    user) [[ $2 =~ ^[a-z_][a-z0-9_-]*$ && $2 != root ]];;
+    package_id) [[ $2 =~ ^[0-9a-f]{64}-r[1-9][0-9]*$ ]];;
+    *_sha256) [[ $2 =~ ^[0-9a-f]{64}$ ]];;
+    grpc_addr) [[ $2 =~ ^[0-9A-Za-z.:-]+:[0-9]+$ ]];;
+    mgmt_iface) [[ $2 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$ ]];;
+  esac
+}
+load_values() { # FILE with all keys (the settings or the installer's record)
+  local k
+  for k in "${keys[@]}"; do printf -v "s_$k" %s "$(get "$k" "$1")"; local -n v=s_$k; valid "$k" "$v" || die "$1: invalid $k"; done
+  root=$(runtime_root "$s_user") || die "no user $s_user"; package=$root/releases/$s_package_id
+  server=$root/servers/$s_server_sha256/vnp4rs; config=$root/server-configs/$s_package_id/server.yaml
+}
+read_settings() {
+  [[ -f $settings && ! -L $settings ]] || die "there are no settings; run 'p4fab-autoload automatic' while the runtime works"
+  [[ $(get format "$settings") == 1 ]] || die "$settings has another format"
+  load_values "$settings"
+}
+# The settings describe exactly these files; anything else must be chosen by a person.
+check_files() {
+  [[ $(readlink "$root/current") == "releases/$s_package_id" ]] || die "current is not the package of the settings; install it, or run 'p4fab-autoload automatic' again"
+  [[ $(sha "$package/SHA256SUMS") == "$s_package_sums_sha256" ]] || die "the package is missing or was changed"
+  (cd "$package" && sha256sum --check --strict --quiet SHA256SUMS >&2) || die "the package is damaged"
+  [[ $(sha "$server") == "$s_server_sha256" ]] || die "the Server is missing or was changed"
+  [[ $(sha "$config") == "$s_server_config_sha256" ]] || die "the Server configuration is missing or was changed"
+  [[ $(installer_sha) == "$s_installer_sha256" ]] || die "p4fab-autoload was updated; install the runtime once by hand and run 'p4fab-autoload automatic' again"
+}
+
+execute() { # automatic|manual
+  local by=$1 rc=0 i
+  [[ $(uname -r) == "$(kernel)" ]] || die "this is not the P4Fab kernel $(kernel)"
+  read_settings
+  if [[ $by == automatic ]]; then       # the USB adapter may appear late
+    for i in {1..60}; do [[ $(cat "$net/$s_mgmt_iface/carrier" 2>/dev/null) == 1 ]] && break; sleep 1; done
+  fi
+  check_files
+  # The platform check needs the record of this boot's kernel log.
+  systemctl start p4fab-kernel-log.service || die "the kernel log could not be examined"
+  # stage and as_user are also needed by the trap, after this function has ended
+  as_user() { runuser -u "$s_user" -- env HOME="${root%/p4fab-runtime}" USER="$s_user" LOGNAME="$s_user" "$@"; }
+  # p4fab-load consumes its package directory, so it gets a copy, as from the Host.
+  stage=$(as_user mktemp -d /tmp/p4fab-autoload.XXXXXXXX) || die "cannot create a directory in /tmp"
+  trap 'finish "$?"; as_user rm -rf -- "$stage"' EXIT
+  as_user cp -r -- "$package/." "$stage/" && as_user chmod 0755 "$stage/p4fab-load" || die "the package could not be copied"
+  if [[ $by == automatic ]]; then [[ -e $flag && ! -e $off ]] || die "switched to Manual in the meantime"; fi
+  as_user bash "$lib/install_runtime_remote.sh" --package "$stage" --mgmt-iface "$s_mgmt_iface" --server "$server" \
+    --server-sha256 "$s_server_sha256" --server-config "$config" --grpc-addr "$s_grpc_addr" --by "$by" \
+    --expect-package-sums-sha256 "$s_package_sums_sha256" --expect-server-config-sha256 "$s_server_config_sha256" 2>&1 | tee "$run/log" || rc=$?
+  (( rc == 0 )) || { reason=$(sed -n 's/^install_runtime_remote: //p' "$run/log" | tail -1); reason=${reason:-the installer failed}; exit "$rc"; }
+}
+finish() { # keep the result of this attempt in /run
+  { echo "boot_id=$(boot_id)"; echo "by=$by"; echo "result=$([[ $1 == 0 ]] && echo PASS || echo FAIL)"; echo "reason=${reason:-}"; echo "time=$(date --iso-8601=seconds)"; } > "$run/result.env"
+  [[ $1 == 0 ]] && echo "P4FAB_AUTOLOAD_PASS by=$by" || echo "P4FAB_AUTOLOAD_FAIL by=$by ${reason:-}; see p4fab-autoload status" >&2
+}
+
+status() {
+  local by r id up t k
+  echo "mode:            $([[ -e $flag ]] && echo Automatic || echo Manual) (from the next boot on)"
+  if [[ -e $off ]]; then echo "                 disabled by $off"; fi
+  if [[ $(uname -r) != "$(kernel)" ]]; then echo "                 not used under this kernel: $(uname -r)"; fi
+  if [[ -r $settings ]]; then
+    k=$(get user "$settings"); echo "settings:        package $(get package_id "$settings")"; echo "                 Server $(get server_sha256 "$settings" | cut -c1-16)… user $k iface $(get mgmt_iface "$settings") gRPC $(get grpc_addr "$settings")"
+    r=$(readlink "$(runtime_root "$k")/current" 2>/dev/null) || r=unreadable
+    if [[ $r != "releases/$(get package_id "$settings")" ]]; then echo "                 DIFFERENT from current: $r"; fi
+  else echo "settings:        none"; fi
+  id=$(boot_id)
+  if [[ $(get boot_id "$run/result.env") == "$id" ]]; then echo "last attempt:    $(get result "$run/result.env") by=$(get by "$run/result.env") at $(get time "$run/result.env") $(get reason "$run/result.env")"
+  elif [[ -e $run/attempted ]]; then echo "last attempt:    running or interrupted"
+  else echo "last attempt:    none in this boot"; fi
+  if [[ $(get boot_id "$load") == "$id" ]]; then
+    r=$(get result "$load")
+    if [[ $r == running && ! -d /proc/$(get pid "$load") ]]; then r=INTERRUPTED; fi
+    echo "last install:    $r by=$(get by "$load") done=$(get done "$load") step=$(get step "$load") $(get reason "$load")"; echo "                 package $(get package_id "$load")"
+    t=$(get fpga_load_finished "$load")
+    if [[ -n $t ]]; then
+      read -r up _ < /proc/uptime; k=${t#*uptime=}; k=$(( ${up%.*} - ${k%.*} ))
+      echo "FPGA load:       ${t% uptime=*}, $((k / 3600)) h $((k % 3600 / 60)) min ago (a design with an evaluation license can stop after about 48 h)"
+    elif [[ -n $(get fpga_load_started "$load") ]]; then echo "FPGA load:       started $(get fpga_load_started "$load"), not finished; the FPGA content is unknown, do not read PL addresses"
+    else echo "FPGA load:       none by this installer in this boot"; fi
+  else echo "last install:    none in this boot"; echo "FPGA load:       none by this installer in this boot; do not read PL addresses"; fi
+  if pgrep -x vnp4rs >/dev/null 2>&1; then echo "P4Runtime Server: running"; else echo "P4Runtime Server: not running"; fi
+}
+
+automatic() {
+  local v
+  [[ $(uname -r) == "$(kernel)" ]] || die "this is not the P4Fab kernel $(kernel)"
+  # The installer's lock: the record and the files cannot change while they are compared and registered.
+  [[ -e $lock ]] || die "first install the package with its Server by install_p4runtime.sh in this boot; Automatic repeats exactly that"
+  exec 9< "$lock" && flock -n 9 || die "a P4Fab load is running; run this again after it"
+  [[ $(get boot_id "$load") == "$(boot_id)" && $(get result "$load") == PASS && -n $(get server_sha256 "$load") ]] \
+    || die "first install the package with its Server by install_p4runtime.sh in this boot; Automatic repeats exactly that"
+  pgrep -x vnp4rs >/dev/null 2>&1 || die "the P4Runtime Server is not running"
+  # Only values that the installer recorded are taken; none is computed here from the present files.
+  load_values "$load"; check_files
+  mkdir -p "$conf"; chmod 0755 "$conf"
+  { echo format=1
+    for v in "${keys[@]}"; do local -n n=s_$v; echo "$v=$n"; done; } > "$settings.new"
+  chmod 0644 "$settings.new"
+  rm -f -- "$flag"; mv -f -- "$settings.new" "$settings"      # no moment with a flag and other settings
+  read_settings; check_files      # what the next boot will read
+  : > "$flag"; sync -f "$conf"
+  if [[ -e $off ]]; then echo "NOTE: $off still disables the automatic load" >&2; fi
+  echo "P4FAB_AUTOLOAD_MODE_PASS mode=Automatic package=$s_package_id (from the next boot on)"
+}
+
+reason=
+[[ $# == 1 ]] || { sed -n '4,9s/^# *//p' "$0"; exit 2; }
+case $1 in
+  status) status;;
+  automatic) need_root; automatic;;
+  manual) need_root; rm -f -- "$flag"; if [[ -d $conf ]]; then sync -f "$conf"; fi; echo "P4FAB_AUTOLOAD_MODE_PASS mode=Manual (from the next boot on; the running system is not changed)";;
+  run) need_root; mkdir -p "$run"; by=manual; trap 'finish "$?"' EXIT; execute manual;;
+  boot)
+    need_root; [[ -e $flag && ! -e $off ]] || exit 0
+    mkdir -p "$run"; mkdir "$run/attempted" 2>/dev/null || { echo "already done in this boot; use 'p4fab-autoload run'"; exit 0; }
+    # A failure is recorded, but this unit must not count as failed (see p4fab-autoload.service).
+    set +e; (set -e; by=automatic; trap 'finish "$?"' EXIT; execute automatic); exit 0;;
+  uninstall)
+    need_root; ! systemctl is-active --quiet p4fab-autoload.service || echo "NOTE: the Server started at the boot keeps running" >&2
+    rm -f -- "$flag" "$settings" "$units/timers.target.wants/p4fab-autoload.timer" "$units"/p4fab-autoload.{timer,service} "$R/usr/local/sbin/p4fab-autoload"
+    if [[ -d $conf ]]; then rmdir -- "$conf"; fi; rm -rf -- "$lib"; systemctl daemon-reload; echo P4FAB_AUTOLOAD_UNINSTALL_PASS;;
+  *) die "unknown command: $1";;
+esac

@@ -1,0 +1,37 @@
+From: P4Fab P4Runtime porting
+Subject: [PATCH] target: initialize VNP4 2.5 table key-name fields
+
+VNP4 2.5 adds KeyNameListSize and KeyNameListPtr to
+XilVitisNetP4TableConfig.  The server already obtains match-field names from
+the program JSON and the VNP4 table driver does not consume these metadata
+fields during runtime table initialization or entry operations.  Represent
+the intentionally absent C metadata list with its conventional empty form.
+
+---
+ src/target/schema/table_config.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/target/schema/table_config.rs b/src/target/schema/table_config.rs
+index e3fae5f..0bbdfec 100644
+--- a/src/target/schema/table_config.rs
++++ b/src/target/schema/table_config.rs
+@@ -6,6 +6,7 @@ use crate::target::schema::GlobalActionsSchema;
+ use serde::Deserialize;
+ use serde::Serialize;
+ use std::collections::HashMap;
++use std::ptr::null_mut;
+ use std::slice;
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -78,6 +79,9 @@ impl TableConfigSchema {
+             ActionIdWidthBits: self.action_id_width_bits,
+             ActionListSize: self.action_list_size,
+             ActionListPtr: self.action_ptr_list.as_ref().unwrap().as_ptr() as *mut *mut XilVitisNetP4Action,
++            // VNP4 2.5 key-name metadata is not used by the runtime table API.
++            KeyNameListSize: 0,
++            KeyNameListPtr: null_mut(),
+         }
+     }
+ }
+-- 
+2.43.0

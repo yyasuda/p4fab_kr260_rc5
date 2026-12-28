@@ -1,0 +1,401 @@
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -45,4 +45,14 @@
+         #[arg(long, value_name = "GENERATED_SV_PACKAGE")]
+         counter_metadata: Option<PathBuf>,
+     },
++
++    #[command(name = "normalize-p4info")]
++    #[command(alias = "n")]
++    #[command(about = "Convert VNP4 vendor-specific P4Info match type extensions (field_mask) to standard P4Runtime match types (OPTIONAL)")]
++    NormalizeP4InfoCommand {
++        #[arg(value_name = "INPUT_P4INFO_JSON")]
++        input_file: PathBuf,
++        #[arg(value_name = "OUTPUT_P4INFO_JSON")]
++        output_file: PathBuf,
++    },
+ }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,7 @@
+     pub mod driver;
+     pub mod error;
+     pub mod p4info;
++    pub mod p4info_normalize;
+     pub mod process;
+     pub mod program {
+         pub mod action;
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4,6 +4,7 @@
+ use vnp4rs::cli::Commands;
+ use vnp4rs::logging;
+ use vnp4rs::server::process::RunServerProcess;
++use vnp4rs::target::p4info_normalize::normalize_file;
+ use vnp4rs::target::process::GenerateTargetConfigProcess;
+ 
+ fn main() {
+@@ -28,5 +29,16 @@
+                 exit(1);
+             }
+         }
++        Commands::NormalizeP4InfoCommand { input_file, output_file } => {
++            match normalize_file(input_file, output_file) {
++                Ok(converted) => {
++                    println!("P4FAB_P4INFO_NORMALIZE_PASS converted={converted}");
++                }
++                Err(err) => {
++                    logging::chain_error("Failed to normalize P4Info", &err);
++                    exit(1);
++                }
++            }
++        }
+     }
+ }
+--- /dev/null
++++ b/src/target/p4info_normalize.rs
+@@ -0,0 +1,215 @@
++// 08-5o-5a: the VNP4 2.5 P4 compiler's P4Info generator never emits the
++// standard P4Runtime `"matchType": "OPTIONAL"` for a table key declared with
++// the xsa.p4 `field_mask` match_kind. Instead it emits the vendor-specific
++// `"otherMatchType": "field_mask"` oneof variant (see the P4Runtime
++// MatchField proto's `match_type` oneof: a standard enum `match_type` or a
++// free-form `other_match_type` string). This Server's own P4Info loader
++// (src/target/p4info.rs's JsonMatchField) only recognizes the standard
++// string literals and does not process `otherMatchType` at all, so a raw
++// VNP4-compiled P4Info with a field_mask field is rejected at Server
++// startup. This module performs a structured, field_mask-only correction of
++// the vendor extension to the standard representation as a runtime package
++// build step (see scripts/package_five_port_runtime.sh), leaving every
++// other part of the P4Info -- table/field/action IDs, names, bitwidths,
++// standard match types, and any other vendor extension -- untouched.
++
++use serde_json::Value;
++use std::fs::File;
++use std::io::BufReader;
++use std::path::{Path, PathBuf};
++use thiserror::Error;
++
++const FIELD_MASK_OTHER_MATCH_TYPE: &str = "field_mask";
++const OPTIONAL_MATCH_TYPE: &str = "OPTIONAL";
++
++#[derive(Debug, Error)]
++pub enum P4InfoNormalizeError {
++    #[error("failed to read P4Info '{path}'")]
++    FileRead { path: PathBuf, #[source] source: std::io::Error },
++    #[error("failed to write P4Info '{path}'")]
++    FileWrite { path: PathBuf, #[source] source: std::io::Error },
++    #[error("failed to parse/serialize P4Info JSON")]
++    Json(#[from] serde_json::Error),
++    #[error("invalid P4Info for normalization: {0}")]
++    Invalid(String),
++}
++
++/// Converts every table match field declaring the VNP4 `field_mask` vendor
++/// extension (`"otherMatchType": "field_mask"`) into the standard P4Runtime
++/// `"matchType": "OPTIONAL"` representation, in place. Returns the number of
++/// fields converted. Any other vendor extension is left untouched. A field
++/// declaring both a standard match type and a vendor extension, or neither,
++/// is rejected as an invalid/contradictory schema -- the whole conversion
++/// fails and nothing is written.
++pub fn normalize_value(root: &mut Value) -> Result<usize, P4InfoNormalizeError> {
++    let tables = root
++        .get_mut("tables")
++        .ok_or_else(|| P4InfoNormalizeError::Invalid("P4Info is missing 'tables'".into()))?
++        .as_array_mut()
++        .ok_or_else(|| P4InfoNormalizeError::Invalid("P4Info 'tables' must be an array".into()))?;
++
++    let mut converted = 0usize;
++    for table in tables.iter_mut() {
++        let table_name = table
++            .get("preamble")
++            .and_then(|p| p.get("name"))
++            .and_then(|n| n.as_str())
++            .unwrap_or("<unknown>")
++            .to_string();
++        let match_fields = table
++            .get_mut("matchFields")
++            .ok_or_else(|| P4InfoNormalizeError::Invalid(format!("table '{table_name}' is missing 'matchFields'")))?
++            .as_array_mut()
++            .ok_or_else(|| P4InfoNormalizeError::Invalid(format!("table '{table_name}' 'matchFields' must be an array")))?;
++
++        for field in match_fields.iter_mut() {
++            let obj = field
++                .as_object_mut()
++                .ok_or_else(|| P4InfoNormalizeError::Invalid(format!("table '{table_name}' has a non-object match field")))?;
++            let field_name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("<unknown>").to_string();
++            let has_match_type = obj.contains_key("matchType");
++            let other_match_type = obj.get("otherMatchType").and_then(|v| v.as_str()).map(str::to_string);
++
++            match (has_match_type, other_match_type.as_deref()) {
++                (true, None) => {
++                    // Already a standard match type; leave untouched.
++                }
++                (false, None) => {
++                    return Err(P4InfoNormalizeError::Invalid(format!(
++                        "table '{table_name}' field '{field_name}' declares neither matchType nor otherMatchType"
++                    )));
++                }
++                (true, Some(other)) => {
++                    return Err(P4InfoNormalizeError::Invalid(format!(
++                        "table '{table_name}' field '{field_name}' declares both matchType and otherMatchType ('{other}')"
++                    )));
++                }
++                (false, Some(FIELD_MASK_OTHER_MATCH_TYPE)) => {
++                    obj.remove("otherMatchType");
++                    obj.insert("matchType".to_string(), Value::String(OPTIONAL_MATCH_TYPE.to_string()));
++                    converted += 1;
++                }
++                (false, Some(_other)) => {
++                    // A vendor extension other than field_mask: not ours to
++                    // interpret, leave it exactly as VNP4 produced it.
++                }
++            }
++        }
++    }
++    Ok(converted)
++}
++
++pub fn normalize_file<P: AsRef<Path>, Q: AsRef<Path>>(input: P, output: Q) -> Result<usize, P4InfoNormalizeError> {
++    let input = input.as_ref();
++    let output = output.as_ref();
++    let file = File::open(input).map_err(|source| P4InfoNormalizeError::FileRead { path: input.to_path_buf(), source })?;
++    let mut value: Value = serde_json::from_reader(BufReader::new(file))?;
++    let converted = normalize_value(&mut value)?;
++    let text = serde_json::to_string_pretty(&value)?;
++    std::fs::write(output, text).map_err(|source| P4InfoNormalizeError::FileWrite { path: output.to_path_buf(), source })?;
++    Ok(converted)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn table(match_fields: Value) -> Value {
++        json!({
++            "preamble": {"id": 1, "name": "ingress.optional_table", "alias": "optional_table"},
++            "matchFields": match_fields,
++            "actionRefs": [{"id": 1}],
++            "initialDefaultAction": {"actionId": 1},
++            "size": "64"
++        })
++    }
++
++    #[test]
++    fn single_field_mask_field_is_converted_to_optional() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16, "otherMatchType": "field_mask"}
++        ]))]});
++        let converted = normalize_value(&mut root).unwrap();
++        assert_eq!(converted, 1);
++        let field = &root["tables"][0]["matchFields"][0];
++        assert_eq!(field["matchType"], "OPTIONAL");
++        assert!(field.get("otherMatchType").is_none());
++        // Everything else about the field is preserved.
++        assert_eq!(field["id"], 1);
++        assert_eq!(field["name"], "headers.probe.key_field");
++        assert_eq!(field["bitwidth"], 16);
++    }
++
++    #[test]
++    fn multiple_field_mask_fields_across_tables_are_all_converted() {
++        let mut root = json!({"tables": [
++            table(json!([
++                {"id": 1, "name": "headers.probe.key_a", "bitwidth": 16, "otherMatchType": "field_mask"},
++                {"id": 2, "name": "headers.probe.key_b", "bitwidth": 8, "otherMatchType": "field_mask"}
++            ])),
++            table(json!([
++                {"id": 1, "name": "headers.probe.key_c", "bitwidth": 32, "otherMatchType": "field_mask"}
++            ]))
++        ]});
++        let converted = normalize_value(&mut root).unwrap();
++        assert_eq!(converted, 3);
++        for table in root["tables"].as_array().unwrap() {
++            for field in table["matchFields"].as_array().unwrap() {
++                assert_eq!(field["matchType"], "OPTIONAL");
++            }
++        }
++    }
++
++    #[test]
++    fn standard_match_types_and_ids_are_not_touched() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.exact_field", "bitwidth": 16, "matchType": "EXACT"},
++            {"id": 2, "name": "headers.probe.mask_field", "bitwidth": 16, "otherMatchType": "field_mask"},
++            {"id": 3, "name": "headers.probe.ternary_field", "bitwidth": 16, "matchType": "TERNARY"}
++        ]))]});
++        let converted = normalize_value(&mut root).unwrap();
++        assert_eq!(converted, 1);
++        let fields = root["tables"][0]["matchFields"].as_array().unwrap();
++        assert_eq!(fields[0]["matchType"], "EXACT");
++        assert_eq!(fields[0]["id"], 1);
++        assert_eq!(fields[1]["matchType"], "OPTIONAL");
++        assert_eq!(fields[1]["id"], 2);
++        assert_eq!(fields[2]["matchType"], "TERNARY");
++        assert_eq!(fields[2]["id"], 3);
++    }
++
++    #[test]
++    fn unknown_vendor_extension_other_than_field_mask_is_left_untouched() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16, "otherMatchType": "some_future_vendor_extension"}
++        ]))]});
++        let converted = normalize_value(&mut root).unwrap();
++        assert_eq!(converted, 0);
++        let field = &root["tables"][0]["matchFields"][0];
++        assert_eq!(field["otherMatchType"], "some_future_vendor_extension");
++        assert!(field.get("matchType").is_none());
++    }
++
++    #[test]
++    fn field_declaring_both_match_type_and_vendor_extension_is_rejected() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16, "matchType": "EXACT", "otherMatchType": "field_mask"}
++        ]))]});
++        assert!(normalize_value(&mut root).is_err());
++    }
++
++    #[test]
++    fn field_declaring_neither_match_type_is_rejected() {
++        let mut root = json!({"tables": [table(json!([
++            {"id": 1, "name": "headers.probe.key_field", "bitwidth": 16}
++        ]))]});
++        assert!(normalize_value(&mut root).is_err());
++    }
++
++    #[test]
++    fn missing_tables_array_is_rejected() {
++        let mut root = json!({"notTables": []});
++        assert!(normalize_value(&mut root).is_err());
++    }
++}
+--- a/src/target/program/match_type.rs
++++ b/src/target/program/match_type.rs
+@@ -15,6 +15,24 @@
+     Lpm,
+     Ternary,
+     Range,
++    // 08-5o-5a: the VNP4 2.5 P4 compiler emits main.json key entries with
++    // `"match_type": "field_mask"` for a P4 table key declared with the
++    // xsa.p4 `field_mask` match_kind (see src/cli.rs's `generate-target-config`
++    // command, which deserializes main.json through this enum via
++    // MatchField::match_type in match_field.rs). `field_mask` is the VNP4
++    // construct that actually compiles to driver FormatString 'b' (a mask
++    // that must be all-set or all-clear, never partial) -- precisely the
++    // semantics patch 0011's align_target_config() already requires for
++    // MatchType::Optional. Prior to this patch, generate-target-config
++    // rejected such main.json files outright ("unknown variant `field_mask`,
++    // expected one of `exact`, `lpm`, `ternary`, `range`, `optional`"), so a
++    // VNP4-native Optional-equivalent table could never produce a
++    // TargetConfig without manually editing the compiler's own output
++    // (08-5o-5's experimental workaround). The alias below makes
++    // `field_mask` deserialize as Optional directly; it does not change how
++    // this enum serializes (still "optional") or how any other match_type
++    // string is accepted/rejected.
++    #[serde(alias = "field_mask")]
+     Optional,
+ }
+ 
+@@ -67,3 +85,31 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn main_json_field_mask_is_accepted_as_optional() {
++        let parsed: MatchType = serde_json::from_str("\"field_mask\"").unwrap();
++        assert_eq!(parsed, MatchType::Optional);
++    }
++
++    #[test]
++    fn main_json_optional_is_still_accepted() {
++        let parsed: MatchType = serde_json::from_str("\"optional\"").unwrap();
++        assert_eq!(parsed, MatchType::Optional);
++    }
++
++    #[test]
++    fn main_json_unknown_match_type_is_still_rejected() {
++        assert!(serde_json::from_str::<MatchType>("\"bogus\"").is_err());
++        assert!(serde_json::from_str::<MatchType>("\"other_vendor_extension\"").is_err());
++    }
++
++    #[test]
++    fn optional_still_serializes_as_optional_not_field_mask() {
++        assert_eq!(serde_json::to_string(&MatchType::Optional).unwrap(), "\"optional\"");
++    }
++}
+--- a/src/target/p4info.rs
++++ b/src/target/p4info.rs
+@@ -651,4 +651,38 @@
+         assert_eq!(register_bitwidth(&p4.registers[0]).unwrap(), 16);
+         assert_eq!(register_bitwidth(&p4.registers[1]).unwrap(), 13);
+     }
++
++    // 08-5o-5a: real KR260 hardware-built P4Info/TargetConfig for a table
++    // whose single key is declared with the VNP4 `field_mask` match_kind
++    // (compiled to driver FormatString "16b"), standardized to
++    // "matchType": "OPTIONAL" by this round's normalize-p4info step (see
++    // src/target/p4info_normalize.rs and fixtures/optional-field-mask/ under
++    // this round's own fixture directory; the main.json/P4Info/TargetConfig
++    // themselves originate from 08-5o-5's real build, unmodified).
++    fn optional_field_mask_fixture() -> (P4Info, TargetConfigSchema) {
++        let p4 = load_json(env::var("VNP4_OPTIONAL_FIELDMASK_P4INFO_JSON").expect("VNP4_OPTIONAL_FIELDMASK_P4INFO_JSON")).unwrap();
++        let target = TargetConfigSchema::load_json(env::var("VNP4_OPTIONAL_FIELDMASK_TARGET_CONFIG_JSON").expect("VNP4_OPTIONAL_FIELDMASK_TARGET_CONFIG_JSON")).unwrap();
++        (p4, target)
++    }
++
++    #[test]
++    fn optional_field_mask_formatstring_b_is_accepted() {
++        let (p4, mut target) = optional_field_mask_fixture();
++        assert_eq!(p4.tables[0].match_fields[0].r#match, Some(Match::MatchType(P4MatchType::Optional as i32)));
++        align_target_config(&mut target, &p4).unwrap();
++        let table = target.table_list.0.values().next().unwrap();
++        let field = table.match_field_list.0.values().next().unwrap();
++        assert_eq!(field.match_type, MatchType::Optional);
++    }
++
++    #[test]
++    fn optional_field_mask_formatstring_t_is_still_rejected() {
++        let (p4, mut target) = optional_field_mask_fixture();
++        let table = target.table_list.0.values_mut().next().unwrap();
++        let format = table.config.cam_config.format_string.to_str().unwrap().to_string();
++        assert!(format.ends_with('b'));
++        let retyped = format!("{}t", &format[..format.len() - 1]);
++        table.config.cam_config.format_string = std::ffi::CString::new(retyped).unwrap();
++        assert!(align_target_config(&mut target, &p4).is_err());
++    }
+ }
+--- a/src/target/program/program.rs
++++ b/src/target/program/program.rs
+@@ -98,6 +98,26 @@
+         assert_eq!(program.p4_design_id, json!([]));
+         assert!(program.get_pipeline("main_control".to_string()).is_some());
+     }
++
++    // 08-5o-5a: this is the unmodified, as-compiled main.json from 08-5o-5's
++    // real KR260 hardware build of a table whose single key is declared
++    // with the VNP4 `field_mask` match_kind. Before this round's patch,
++    // `generate-target-config` rejected this exact file outright ("unknown
++    // variant `field_mask`"). This is a mandatory assertion (env var
++    // required via .expect, not a silent `let...else { return }` skip --
++    // see 08-5o-2b's note on globally_scoped_action_aligns_by_bare_name for
++    // why that pattern is avoided here): a missing fixture is a hard test
++    // failure, not a silent pass.
++    #[test]
++    fn real_vnp4_field_mask_main_json_is_accepted() {
++        use crate::target::program::MatchType;
++        let path = std::env::var("VNP4_OPTIONAL_FIELDMASK_PROGRAM_JSON").expect("VNP4_OPTIONAL_FIELDMASK_PROGRAM_JSON must be set (see run_server_qemu_regression.sh)");
++        let program = Program::load_json(path).unwrap();
++        let pipeline = program.get_ingress_pipeline();
++        let table = pipeline.tables.iter().find(|t| t.name.ends_with("optional_table")).expect("fixture must declare optional_table");
++        assert_eq!(table.match_fields.len(), 1);
++        assert_eq!(table.match_fields[0].match_type, MatchType::Optional);
++    }
+ }
+ 
+ impl Program {

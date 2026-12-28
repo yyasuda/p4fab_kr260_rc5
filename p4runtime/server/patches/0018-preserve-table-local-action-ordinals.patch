@@ -1,0 +1,223 @@
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+index 58045a4..5660c56 100644
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -650,7 +650,7 @@ mod tests {
+         let entry = multi_entry(12, &[(3, &fields[2].1), (1, &fields[0].1), (2, &fields[1].1)], &[(3, &[0x5a]), (1, &[0x55]), (2, &[0x0a, 0xbc])]);
+         table.insert(entry).unwrap();
+         let state = driver.0.lock().unwrap();
+-        assert_eq!(state.last_key, [0x0a, 0xbc, 0x02, 0, 0, 0, 0x02, 0x01, 0x11]);
++        assert_eq!(state.last_key, [0x01, 0x10, 0x20, 0x00, 0x00, 0x00, 0x20, 0x1a, 0xbc]);
+         assert_eq!(state.last_parameter, [0x05, 0x5a, 0xbc, 0x5a]);
+         assert_eq!(state.last_action_id, 2);
+     }
+@@ -696,6 +696,35 @@ mod tests {
+         assert!(table.insert(multi_entry(11, &[(1, &fields[0].1), (2, &fields[1].1), (3, &fields[2].1)], &[(1, &[1]), (1, &[1])])).is_err());
+     }
+ 
++    #[test]
++    fn action_id_b4_insert_modify_use_table_ordinals() {
++        let p4info = load_json(std::env::var("VNP4_ACTION_ID_P4INFO_JSON").unwrap()).unwrap();
++        let mut target = TargetConfigSchema::load_json(std::env::var("VNP4_ACTION_ID_TARGET_CONFIG_JSON").unwrap()).unwrap();
++        for (&id, action) in &mut target.table_list.0.values_mut().next().unwrap().config.action_list {
++            action.generated_driver_index = Some(id - 5);
++        }
++        align_target_config(&mut target, &p4info).unwrap();
++        let schema = target.table_list.remove(&34712420).unwrap();
++        let driver = Arc::new(MockDriver(Mutex::new(MockState { key_bytes: 6, parameter_bytes: 2, ..Default::default() })));
++        let mut table = Table { schema, table_context_ptr: Some(std::ptr::dangling_mut()), entries: HashMap::new(), driver: driver.clone() };
++        let mut request = entry([2,4,246,0,0,178], &[4]);
++        request.table_id = 34712420;
++        let Some(TableActionType::Action(action)) = request.action.as_mut().unwrap().r#type.as_mut() else { panic!("action") };
++        action.action_id = 21550959;
++        table.insert(request.clone()).unwrap();
++        assert_eq!(driver.0.lock().unwrap().last_action_id, 0);
++        let Some(TableActionType::Action(action)) = request.action.as_mut().unwrap().r#type.as_mut() else { panic!("action") };
++        action.params[0].value = vec![8];
++        table.modify(request.clone()).unwrap();
++        assert_eq!(driver.0.lock().unwrap().last_action_id, 0);
++        let Some(TableActionType::Action(action)) = request.action.as_mut().unwrap().r#type.as_mut() else { panic!("action") };
++        action.action_id = 23531203;
++        action.params.clear();
++        table.modify(request).unwrap();
++        let state = driver.0.lock().unwrap();
++        assert_eq!((state.inserts, state.updates, state.last_action_id), (1, 2, 1));
++    }
++
+     #[test]
+     fn insert_modify_read_updates_entry_after_driver_success() {
+         let (mut table, driver) = test_table();
+diff --git a/src/target/p4info.rs b/src/target/p4info.rs
+index c02060b..22de1cc 100644
+--- a/src/target/p4info.rs
++++ b/src/target/p4info.rs
+@@ -245,8 +245,25 @@ pub fn align_target_config(target: &mut TargetConfigSchema, p4info: &P4Info) ->
+         let old_default = table.default_action_id;
+         let mut new_default = None;
+         let mut action_list = HashMap::new();
++        // Legacy JSON omitted the C array ordinal. Preserve the historical
++        // contiguous-ID convention only; sparse legacy IDs require regeneration.
++        let count = table.config.action_list_size;
++        let list = &table.config.action_list;
++        if list.len() != count as usize || list.iter().any(|(id, action)| *id != action.id) {
++            return Err(P4InfoError::Invalid(format!("table '{}' inconsistent ActionList", table.name)));
++        }
++        let legacy = list.values().all(|action| action.generated_driver_index.is_none());
++        let mut ordinals = HashSet::new();
++        for (&id, action) in list {
++            let ordinal = if legacy { id } else {
++                action.generated_driver_index.ok_or_else(|| P4InfoError::Invalid(format!("table '{}' missing DriverIndex; regenerate TargetConfig", table.name)))?
++            };
++            if ordinal >= count || !ordinals.insert(ordinal) {
++                return Err(P4InfoError::Invalid(format!("table '{}' invalid DriverIndex; regenerate TargetConfig", table.name)));
++            }
++        }
+         for (old_id, mut action) in std::mem::take(&mut table.config.action_list) {
+-            action.driver_index = old_id;
++            action.driver_index = action.generated_driver_index.unwrap_or(old_id);
+             let short = action.name_string.to_str().map_err(|_| P4InfoError::Invalid("non-UTF8 action name".into()))?;
+             let full = format!("{}.{}", prefix, short);
+             let matches: Vec<&Action> = actions.values().copied().filter(|a| a.preamble.as_ref().map(|p| p.name.as_str()) == Some(full.as_str()) && refs.contains(&a.preamble.as_ref().unwrap().id)).collect();
+@@ -345,6 +362,85 @@ mod tests {
+         (p4, target)
+     }
+ 
++    fn action_id_fixture() -> (P4Info, TargetConfigSchema) {
++        let p4 = load_json(env::var("VNP4_ACTION_ID_P4INFO_JSON").unwrap()).unwrap();
++        let target = TargetConfigSchema::load_json(env::var("VNP4_ACTION_ID_TARGET_CONFIG_JSON").unwrap()).unwrap();
++        (p4, target)
++    }
++
++    #[test]
++    fn action_id_sparse_legacy_rejected() {
++        let (p4, mut target) = action_id_fixture();
++        assert!(align_target_config(&mut target, &p4).is_err());
++    }
++
++    #[test]
++    fn action_id_explicit_order_roundtrip_and_multiple_tables() {
++        let (mut p4, mut target) = action_id_fixture();
++        let table = target.table_list.0.values_mut().next().unwrap();
++        for (&id, action) in &mut table.config.action_list {
++            action.generated_driver_index = Some(id - 5);
++        }
++        let mut second = table.clone();
++        second.id = 99;
++        second.name = "RecircRegisterCounterProcessing.second".into();
++        for action in second.config.action_list.values_mut() {
++            action.generated_driver_index = Some(2 - action.generated_driver_index.unwrap());
++        }
++        target.table_list.insert(99, second);
++        target.table_list_size = 2;
++        let mut p4second = p4.tables[0].clone();
++        p4second.preamble.as_mut().unwrap().id = 99;
++        p4second.preamble.as_mut().unwrap().name = "RecircRegisterCounterProcessing.second".into();
++        p4.tables.push(p4second);
++        let mut target: TargetConfigSchema = serde_json::from_str(&serde_json::to_string(&target).unwrap()).unwrap();
++        align_target_config(&mut target, &p4).unwrap();
++        for (id, expected) in [(34712420, vec!["forward", "drop", "default_to_j10b"]), (99, vec!["default_to_j10b", "drop", "forward"])] {
++            let table = target.table_list.get_mut(&id).unwrap();
++            assert_eq!(table.config.action_list[&21550959].driver_index, if id == 99 { 2 } else { 0 });
++            assert_eq!(table.default_action_id, 21553946);
++            let config = table.config.to_driver_config();
++            let actions = unsafe { std::slice::from_raw_parts(config.ActionListPtr, config.ActionListSize as usize) };
++            let names: Vec<&str> = actions.iter().map(|action| unsafe { std::ffi::CStr::from_ptr((**action).NameStringPtr).to_str().unwrap() }).collect();
++            assert_eq!(names, expected);
++        }
++    }
++
++    #[test]
++    fn action_id_generator_preserves_noncontiguous_ids_in_c_order() {
++        use crate::target::schema::{GlobalActionsSchema, TableConfigSchema};
++        let (p4, mut target) = action_id_fixture();
++        let table = target.table_list.0.values_mut().next().unwrap();
++        for (&id, action) in &mut table.config.action_list {
++            action.generated_driver_index = Some(7 - id);
++        }
++        align_target_config(&mut target, &p4).unwrap();
++        let raw = target.table_list.0.values_mut().next().unwrap().config.to_driver_config();
++        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(env::var("VNP4_ACTION_ID_TARGET_CONFIG_JSON").unwrap()).unwrap()).unwrap();
++        let mut globals: GlobalActionsSchema = serde_json::from_value(json["GlobalActions"].clone()).unwrap();
++        for action in globals.iter_mut() {
++            action.id = action.id * 10 + 3;
++        }
++        let generated = TableConfigSchema::get_action_list(raw, globals);
++        assert_eq!(generated[&53].generated_driver_index, Some(2));
++        assert_eq!(generated[&63].generated_driver_index, Some(1));
++        assert_eq!(generated[&73].generated_driver_index, Some(0));
++        let serialized = serde_json::to_string(&generated).unwrap();
++        let restored: HashMap<u32, crate::target::schema::ActionSchema> = serde_json::from_str(&serialized).unwrap();
++        assert_eq!(restored[&53].generated_driver_index, Some(2));
++    }
++
++    #[test]
++    fn action_id_invalid_ordinals_rejected() {
++        for indices in [[Some(0), Some(0), Some(2)], [Some(0), Some(1), Some(3)], [Some(0), None, Some(2)]] {
++            let (p4, mut target) = action_id_fixture();
++            for (&id, action) in &mut target.table_list.0.values_mut().next().unwrap().config.action_list {
++                action.generated_driver_index = indices[(id - 5) as usize];
++            }
++            assert!(align_target_config(&mut target, &p4).is_err());
++        }
++    }
++
+     #[test]
+     fn actual_counter_metadata_aligns_by_name_unit_and_depth() {
+         let p4 = load_json(env::var("VNP4_COUNTER_P4INFO_JSON").expect("VNP4_COUNTER_P4INFO_JSON")).unwrap();
+diff --git a/src/target/schema/action.rs b/src/target/schema/action.rs
+index 436e8fd..2954b63 100644
+--- a/src/target/schema/action.rs
++++ b/src/target/schema/action.rs
+@@ -23,6 +23,10 @@ pub struct ActionSchema {
+     #[serde(rename = "ParamList")]
+     pub param_list: HashMap<u32, AttributeSchema>,
+ 
++    // Table-local ordinal from the generated C ActionList array.
++    #[serde(rename = "DriverIndex", default, skip_serializing_if = "Option::is_none")]
++    pub generated_driver_index: Option<u32>,
++
+     #[serde(skip)]
+     pub driver_index: u32,
+ 
+@@ -36,6 +40,7 @@ impl ActionSchema {
+         Self {
+             id,
+             driver_index,
++            generated_driver_index: Some(driver_index),
+             name_string,
+             param_list_size: params.len() as u32,
+             param_list: params.into_iter().map(|param| (param.id, param)).collect(),
+@@ -43,16 +48,16 @@ impl ActionSchema {
+         }
+     }
+ 
+-    pub fn from_driver_config(action: XilVitisNetP4Action, global_actions: &GlobalActionsSchema) -> Self {
++    pub fn from_driver_config(action: XilVitisNetP4Action, global_actions: &GlobalActionsSchema, driver_index: u32) -> Self {
+         let name = ActionSchema::get_name(action);
+         let global_action = global_actions.get(name.to_string_lossy().to_string()).unwrap();
+-        let driver_index = global_action.id;
+         Self {
+             id: global_action.id,
+             name_string: name,
+             param_list_size: action.ParamListSize,
+             param_list: ActionSchema::get_param_list(action, global_action),
+             driver_index,
++            generated_driver_index: Some(driver_index),
+             param_list_raw: None,
+         }
+     }
+diff --git a/src/target/schema/table_config.rs b/src/target/schema/table_config.rs
+index 1f96532..b57d32b 100644
+--- a/src/target/schema/table_config.rs
++++ b/src/target/schema/table_config.rs
+@@ -54,8 +54,8 @@ impl TableConfigSchema {
+         let mut action_list: HashMap<u32, ActionSchema> = HashMap::new();
+         unsafe {
+             let array = slice::from_raw_parts(config.ActionListPtr, config.ActionListSize as usize);
+-            for &action_raw in array.iter() {
+-                let action = ActionSchema::from_driver_config(*action_raw, &global_actions);
++            for (index, &action_raw) in array.iter().enumerate() {
++                let action = ActionSchema::from_driver_config(*action_raw, &global_actions, index as u32);
+                 action_list.insert(action.id, action);
+             }
+         }

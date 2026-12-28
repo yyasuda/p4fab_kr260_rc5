@@ -1,0 +1,14 @@
+p4fab-autoload: load the P4Fab runtime package and start its P4Runtime Server after a boot.
+
+  p4fab-autoload status            what is set and what happened in this boot
+  sudo p4fab-autoload automatic    repeat the successful installation of this boot after every boot
+  sudo p4fab-autoload manual       do nothing after a boot (default)
+
+If the automatic load prevents the use of the machine:
+  - log in by SSH or UART within 90 seconds after the boot:   sudo p4fab-autoload manual
+  - or start the standard Ubuntu kernel once from U-Boot (P4Fab units do nothing there), then the same command:
+      setenv boot_scripts boot-ubuntu.scr.uimg; run bootcmd
+  - or put the microSD card in a PC and create the file p4fab-autoload-off on its FAT partition.
+
+There is no retry, no watchdog and no periodic load.  "systemctl stop/restart p4fab-autoload.service" is refused.
+Details: RUNTIME.md of p4fab_kr260_rc5.

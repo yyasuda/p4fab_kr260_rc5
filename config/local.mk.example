@@ -1,0 +1,11 @@
+# Copy to config/local.mk for host-local overrides. local.mk is ignored by Git.
+AMD_TOOLS_ROOT ?= /opt/AMD/2026.1
+VIVADO_SETTINGS ?= $(AMD_TOOLS_ROOT)/Vivado/settings64.sh
+# The environment wins over this line, so a value set by your license setup is kept.
+XILINXD_LICENSE_FILE ?= /path/to/site/license
+JOBS ?= 8
+TARGET_HOST ?=
+TARGET_USER ?=
+TARGET_STAGE_DIR ?= /tmp/p4fab-runtime
+# verilog-ethernet is a pinned Git submodule under third_party/; no external
+# workspace source path is required.

@@ -1,0 +1,168 @@
+diff --git a/src/target/program/field.rs b/src/target/program/field.rs
+index 10fb80e..3874e0b 100644
+--- a/src/target/program/field.rs
++++ b/src/target/program/field.rs
+@@ -1,7 +1,9 @@
++use serde::de::Error;
+ use serde::Deserialize;
+ use serde::Deserializer;
+ use serde::Serialize;
+ use serde::Serializer;
++use serde_json::Value;
+ 
+ #[derive(Debug, Clone)]
+ pub struct Field {
+@@ -15,11 +17,152 @@ impl<'de> Deserialize<'de> for Field {
+     where
+         D: Deserializer<'de>,
+     {
+-        let (name, bitwidth, signed) = <(String, i32, bool)>::deserialize(deserializer)?;
++        let values = Vec::<Value>::deserialize(deserializer)?;
++        let name = values
++            .first()
++            .and_then(Value::as_str)
++            .ok_or_else(|| D::Error::custom("field name must be a string"))?
++            .to_string();
++
++        if values.len() != 5 {
++            return Err(D::Error::custom(format!(
++                "VNP4 2.5 field '{name}' must contain 5 elements, got {}",
++                values.len()
++            )));
++        }
++
++        if values[1].as_str() == Some("*") {
++            return Err(D::Error::custom(format!(
++                "unsupported variable-width field '{name}'"
++            )));
++        }
++
++        let bitwidth = values[1]
++            .as_i64()
++            .filter(|width| *width > 0 && *width <= i32::MAX as i64)
++            .ok_or_else(|| D::Error::custom(format!("field '{name}' has invalid bitwidth")))?
++            as i32;
++        let signed = values[2]
++            .as_bool()
++            .ok_or_else(|| D::Error::custom(format!("field '{name}' signed flag must be a boolean")))?;
++
++        values[3].as_bool().ok_or_else(|| {
++            D::Error::custom(format!("field '{name}' fourth element must be a boolean"))
++        })?;
++
++        let descriptor = values[4].as_object().ok_or_else(|| {
++            D::Error::custom(format!("field '{name}' descriptor must be an object"))
++        })?;
++        let has_type = match descriptor.get("type") {
++            Some(value) => {
++                let type_name = value.as_str().ok_or_else(|| {
++                    D::Error::custom(format!("field '{name}' descriptor type must be a string"))
++                })?;
++                if type_name.starts_with("varbit<") {
++                    return Err(D::Error::custom(format!(
++                        "unsupported variable-width field '{name}'"
++                    )));
++                }
++                true
++            }
++            None => false,
++        };
++        let has_padding = match descriptor.get("padding") {
++            Some(value) => {
++                value.as_bool().ok_or_else(|| {
++                    D::Error::custom(format!(
++                        "field '{name}' descriptor padding flag must be a boolean"
++                    ))
++                })?;
++                true
++            }
++            None => false,
++        };
++        if !has_type && !has_padding {
++            return Err(D::Error::custom(format!(
++                "field '{name}' descriptor must contain a string type or boolean padding flag"
++            )));
++        }
++
+         Ok(Field { name, bitwidth, signed })
+     }
+ }
+ 
++#[cfg(test)]
++mod tests {
++    use super::Field;
++    use serde_json::json;
++
++    #[test]
++    fn deserializes_vnp4_2_5_fixed_field() {
++        let field: Field =
++            serde_json::from_value(json!(["payload", 32, false, false, {"type": "bit<32>"}]))
++                .unwrap();
++        assert_eq!(field.name, "payload");
++        assert_eq!(field.bitwidth, 32);
++        assert!(!field.signed);
++    }
++
++    #[test]
++    fn rejects_vnp4_2_5_varbit_field() {
++        let error = serde_json::from_value::<Field>(
++            json!(["payload", "*", false, false, {"type": "varbit<256>"}]),
++        )
++        .unwrap_err();
++        assert!(error.to_string().contains("unsupported variable-width field 'payload'"));
++    }
++
++    #[test]
++    fn accepts_vnp4_2_5_padding_descriptor() {
++        let field: Field =
++            serde_json::from_value(json!(["_padding", 7, false, false, {"padding": true}]))
++                .unwrap();
++        assert_eq!(field.name, "_padding");
++        assert_eq!(field.bitwidth, 7);
++    }
++
++    #[test]
++    fn rejects_invalid_bitwidth() {
++        let zero = serde_json::from_value::<Field>(
++            json!(["data", 0, false, false, {"type": "bit<0>"}]),
++        )
++        .unwrap_err();
++        assert!(zero.to_string().contains("field 'data' has invalid bitwidth"));
++
++        let text = serde_json::from_value::<Field>(
++            json!(["data", "32", false, false, {"type": "bit<32>"}]),
++        )
++        .unwrap_err();
++        assert!(text.to_string().contains("field 'data' has invalid bitwidth"));
++    }
++
++    #[test]
++    fn rejects_invalid_element_count_and_types() {
++        let count = serde_json::from_value::<Field>(json!(["data", 32, false])).unwrap_err();
++        assert!(count.to_string().contains("must contain 5 elements"));
++
++        let fourth = serde_json::from_value::<Field>(
++            json!(["data", 32, false, "false", {"type": "bit<32>"}]),
++        )
++        .unwrap_err();
++        assert!(fourth.to_string().contains("fourth element must be a boolean"));
++
++        let descriptor =
++            serde_json::from_value::<Field>(json!(["data", 32, false, false, []])).unwrap_err();
++        assert!(descriptor.to_string().contains("descriptor must be an object"));
++    }
++
++    #[test]
++    fn keeps_three_element_serialization() {
++        let field = Field {
++            name: "data".to_string(),
++            bitwidth: 32,
++            signed: false,
++        };
++        assert_eq!(serde_json::to_value(field).unwrap(), json!(["data", 32, false]));
++    }
++}
++
+ impl Serialize for Field {
+     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+     where

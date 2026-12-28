@@ -1,0 +1,20 @@
+[Unit]
+Description=Load the P4Fab runtime and start the P4Runtime Server once after the boot
+Documentation=file:/usr/lib/p4fab-autoload/README
+ConditionKernelVersion=@KERNEL_RELEASE@
+# Manual mode: this file does not exist.
+ConditionPathExists=/etc/p4fab-autoload/automatic
+# Emergency switch that can be set from any PC: a file on the boot partition of the microSD card.
+ConditionPathExists=!/boot/firmware/p4fab-autoload-off
+RequiresMountsFor=/boot/firmware
+After=multi-user.target
+# "systemctl restart", also by package tools, must neither load again nor stop the Server.
+RefuseManualStop=yes
+
+[Service]
+# The Server stays in this unit.  A failed load is reported by "p4fab-autoload status" and in the
+# journal, not as a failed unit: that would block the platform check of the next manual install.
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/p4fab-autoload/p4fab-autoload boot
+TimeoutStartSec=10min

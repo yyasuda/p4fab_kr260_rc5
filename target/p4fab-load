@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly interface=eth2
+readonly manager=/sys/class/fpga_manager/fpga0
+readonly firmware_base=/lib/firmware
+readonly firmware_namespace=xilinx/p4fab-runtime
+readonly firmware_root="$firmware_base/$firmware_namespace"
+readonly files=(p4fab_kr260.bit.bin p4fab_kr260.xsa main.json p4fab.p4info.json
+  libvitisnetp4drv.a vitis_net_p4_core_defs.h runtime-config.env target-config.json hardware-abi.env
+  table_info table_reset table_api_test p4fab-stats p4fab-load runtime-manifest SHA256SUMS
+  main.p4 p4-provenance.env statistics-abi.env runtime-helper/common.sh
+  runtime-helper/apply.sh runtime-helper/rearm.sh runtime-helper/prepare.sh runtime-helper/audit.sh
+  runtime-helper/wait-management.sh)
+# Files that only exist when the package was built by a normalizing
+# packaging step (e.g. Optional field_mask auto-normalization, 08-5o-7a);
+# present only if listed in the package's own SHA256SUMS, never required.
+readonly optional_files=(p4fab.p4info.json.as-compiled)
+
+fail() { echo "p4fab-load: $*" >&2; exit 2; }
+
+self_test=0
+runtime_root=
+
+if [[ $# -eq 1 && $1 == --check-paths ]]; then
+  [[ "$firmware_root" == /lib/firmware/xilinx/p4fab-runtime ]]
+  echo "P4FAB_FIRMWARE_PATH_CHECK_PASS path=$firmware_root"
+  exit 0
+fi
+
+if [[ $# -eq 3 && $1 == --self-test-package ]]; then
+  self_test=1
+  stage_dir=$2
+  runtime_root=$3
+  [[ "$runtime_root" =~ ^/tmp/[A-Za-z0-9._/-]+$ && "$runtime_root" != *..* ]] || fail "unsafe self-test runtime root"
+else
+  [[ ${EUID:-$(id -u)} -ne 0 ]] || fail "run this helper as the target user, not as root"
+  [[ $# -eq 1 ]] || fail "usage: p4fab-load <staged-package-directory> | p4fab-load --self-test-package <package-directory> <runtime-root>"
+  stage_dir=$1
+  runtime_root="$HOME/p4fab-runtime"
+fi
+
+[[ "$stage_dir" =~ ^/tmp/[A-Za-z0-9._/-]+$ && "$stage_dir" != *..* ]] || fail "unsafe staging directory"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+(( self_test )) || [[ "$stage_dir" == "$script_dir" ]] || fail "helper must run from the staged package directory"
+for name in "${files[@]}"; do
+  [[ -f "$stage_dir/$name" && ! -L "$stage_dir/$name" ]] || fail "invalid package file: $name"
+done
+for name in "${optional_files[@]}"; do
+  [[ ! -e "$stage_dir/$name" || ( -f "$stage_dir/$name" && ! -L "$stage_dir/$name" ) ]] || fail "invalid package file: $name"
+done
+for tool in cat chmod cmp grep install ip ln mkdir mv readlink rm rmdir sed sha256sum stat sleep sudo tee; do
+  command -v "$tool" >/dev/null 2>&1 || fail "missing required command: $tool"
+done
+(cd "$stage_dir" && sha256sum --check --strict SHA256SUMS) || fail "staged SHA256SUMS validation failed"
+generation=$(sed -n 's/^generation_id=//p' "$stage_dir/runtime-manifest")
+revision=$(sed -n 's/^package_revision=//p' "$stage_dir/runtime-manifest")
+package_id=$(sed -n 's/^package_id=//p' "$stage_dir/runtime-manifest")
+format_version=$(sed -n 's/^format_version=//p' "$stage_dir/runtime-manifest")
+source_commit=$(sed -n 's/^source_commit=//p' "$stage_dir/runtime-manifest")
+submodule_commit=$(sed -n 's/^verilog_ethernet_commit=//p' "$stage_dir/runtime-manifest")
+xsa_manifest_sha=$(sed -n 's/^xsa_sha256=//p' "$stage_dir/runtime-manifest")
+[[ "$format_version" == 5 ]] || fail "unsupported manifest format"
+[[ "$generation" =~ ^[0-9a-f]{64}$ ]] || fail "invalid generation_id"
+[[ "$revision" =~ ^[1-9][0-9]*$ ]] || fail "invalid package_revision"
+[[ "$package_id" =~ ^[0-9a-f]{64}-r${revision}$ ]] || fail "invalid matching package_id"
+(( self_test )) || [[ "${P4FAB_PLATFORM_CHECKED:-}" == "$package_id" ]] || fail "do not run this helper directly; install_runtime_remote.sh checks the Linux platform and runs it"
+[[ "$source_commit" =~ ^[0-9a-f]{40}$ ]] || fail "invalid source_commit"
+[[ "$submodule_commit" =~ ^[0-9a-f]{40}$ ]] || fail "invalid verilog_ethernet_commit"
+bitstream_sha=$(sha256sum "$stage_dir/p4fab_kr260.bit.bin"); bitstream_sha=${bitstream_sha%% *}
+[[ "$generation" == "$bitstream_sha" ]] || fail "generation_id does not match bitstream SHA-256"
+xsa_sha=$(sha256sum "$stage_dir/p4fab_kr260.xsa"); xsa_sha=${xsa_sha%% *}
+[[ "$xsa_manifest_sha" == "$xsa_sha" ]] || fail "xsa_sha256 does not match XSA"
+
+releases_root="$runtime_root/releases"
+release_dir="$releases_root/$package_id"
+new_release="$releases_root/${package_id}.new.$$"
+load_release=
+firmware_name="$firmware_namespace/p4fab-${generation:0:16}-r${revision}.bit.bin"
+firmware_path="$firmware_base/$firmware_name"
+initial_up=0
+restore_needed=0
+new_release_created=0
+
+cleanup() {
+  status=$?
+  trap - EXIT INT TERM HUP
+  if (( restore_needed )); then
+    if (( initial_up )); then sudo ip link set dev "$interface" up || true
+    else sudo ip link set dev "$interface" down || true; fi
+  fi
+  (( self_test )) || sudo rm -f -- "$firmware_path" || true
+  if (( new_release_created )); then
+    for name in "${files[@]}" "${optional_files[@]}"; do rm -f -- "$new_release/$name"; done
+    rmdir -- "$new_release" 2>/dev/null || true
+  fi
+  if (( ! self_test )); then
+    for name in "${files[@]}" "${optional_files[@]}"; do rm -f -- "$stage_dir/$name"; done
+    rmdir -- "$stage_dir" 2>/dev/null || true
+  fi
+  exit "$status"
+}
+trap cleanup EXIT INT TERM HUP
+
+mkdir -p -- "$releases_root"
+if [[ -e "$release_dir" ]]; then
+  [[ -d "$release_dir" && ! -L "$release_dir" ]] || fail "release path is not a directory"
+  (cd "$release_dir" && sha256sum --check --strict SHA256SUMS) || fail "existing release hash mismatch"
+  cmp -s -- "$stage_dir/SHA256SUMS" "$release_dir/SHA256SUMS" || fail "package identity collision: existing content differs"
+  load_release="$release_dir"
+else
+  mkdir -- "$new_release"
+  mkdir -- "$new_release/runtime-helper"
+  new_release_created=1
+  for name in "${files[@]}"; do install -m 0644 -- "$stage_dir/$name" "$new_release/$name"; done
+  for name in "${optional_files[@]}"; do
+    if [[ -f "$stage_dir/$name" ]]; then install -m 0644 -- "$stage_dir/$name" "$new_release/$name"; fi
+  done
+  chmod 0755 "$new_release/table_info" "$new_release/table_reset" \
+    "$new_release/table_api_test" "$new_release/p4fab-stats"
+  (cd "$new_release" && sha256sum --check --strict SHA256SUMS) || fail "installed release hash mismatch"
+  load_release="$new_release"
+fi
+
+if (( self_test )); then
+  if (( new_release_created )); then
+    mv -- "$new_release" "$release_dir"
+    new_release_created=0
+  fi
+  next_link="$runtime_root/.current.$package_id.$$"
+  ln -s -- "releases/$package_id" "$next_link"
+  mv -Tf -- "$next_link" "$runtime_root/current"
+  [[ $(readlink "$runtime_root/current") == "releases/$package_id" ]] || fail "current link verification failed"
+  echo "P4FAB_PACKAGE_SELF_TEST_PASS generation=$generation package=$package_id"
+  exit 0
+fi
+
+artifact="$load_release/p4fab_kr260.bit.bin"
+size=$(stat -c %s "$artifact")
+(( size >= 1024 * 1024 && size <= 32 * 1024 * 1024 )) || fail "invalid bitstream size: $size"
+[[ -d "$manager" && -r "$manager/state" ]] || fail "FPGA Manager unavailable"
+ip link show dev "$interface" >/dev/null 2>&1 || fail "interface eth2 unavailable"
+sudo install -d -o root -g root -m 0755 "$firmware_root"
+sudo install -o root -g root -m 0644 -- "$artifact" "$firmware_path"
+
+if ip -o link show dev "$interface" | grep -q '<[^>]*UP[,>]'; then initial_up=1; fi
+restore_needed=1
+if (( initial_up )); then sudo ip link set dev "$interface" down; fi
+printf '0\n' | sudo tee "$manager/flags" >/dev/null
+printf '%s\n' "$firmware_name" | sudo tee "$manager/firmware" >/dev/null
+manager_state=
+for _ in {1..40}; do
+  manager_state=$(<"$manager/state")
+  [[ "$manager_state" == operating ]] && break
+  sleep 0.25
+done
+[[ "$manager_state" == operating ]] || fail "FPGA Manager did not reach operating (state=$manager_state)"
+sleep 3
+if (( initial_up )); then sudo ip link set dev "$interface" up
+else sudo ip link set dev "$interface" down; fi
+restore_needed=0
+[[ $(<"$manager/state") == operating ]] || fail "FPGA Manager left operating state"
+
+if (( new_release_created )); then
+  mv -- "$new_release" "$release_dir"
+  new_release_created=0
+fi
+
+next_link="$runtime_root/.current.$package_id.$$"
+ln -s -- "releases/$package_id" "$next_link"
+mv -Tf -- "$next_link" "$runtime_root/current"
+[[ $(readlink "$runtime_root/current") == "releases/$package_id" ]] || fail "current link verification failed"
+echo "P4FAB_RUNTIME_INSTALL_PASS generation=$generation package=$package_id current=$runtime_root/current"

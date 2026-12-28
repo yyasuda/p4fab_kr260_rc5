@@ -1,0 +1,306 @@
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+index 5660c56..ab90883 100644
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -132,10 +132,71 @@ impl Table {
+         self.schema.match_field_list.values().any(|f| !matches!(f.match_type, crate::target::program::MatchType::Exact | crate::target::program::MatchType::Lpm))
+     }
+ 
++    // Smallest number of bits that can represent values 0..=(n-1), i.e. ceil(log2(n)).
++    fn clog2(n: u32) -> u32 {
++        if n <= 1 { 0 } else { 32 - (n - 1).leading_zeros() }
++    }
++
++    // Effective width, in bits, of the VNP4 CAM priority field backing this table.
++    //
++    // XIL_VITIS_NET_P4_CAM_PRIORITY_SIZE_DEFAULT (0xFF) in CamConfig.PrioritySizeBits
++    // is a sentinel meaning "let the driver pick the default width", not a literal
++    // 255-bit field; the TargetConfig JSON always shows 0xFF verbatim when the P4
++    // compiler did not force an explicit width, so the actual width is not visible
++    // there and must be derived from documented VNP4 driver defaults (driver/cam.h,
++    // cam_arg_force_prio_width documentation):
++    //   - TCAM:  default priority width = clog2(NumEntries)   ("applies to TCAM only"
++    //     per CamConfig.PrioritySizeBits's own doc comment in cam_top.h; confirmed by
++    //     real-hardware probing in 08-5o-2 for a 64-entry TCAM table: exactly 6 bits).
++    //   - STCAM: default priority width = clog2(NumMasks), NOT NumEntries (explicitly
++    //     documented separately from TCAM; NumMasks is a distinct CamConfig field).
++    // No default-width rule is documented for BCAM, DCAM, TinyBCAM or TinyTCAM.
++    // TinyTCAM in particular uses "priority" as a literal entry-slot index assigned
++    // by the caller (tiny_cam.h, "Priority specifies the entry number of a
++    // particular key-mask-response entry"), not a value used to resolve overlapping
++    // matches, so the TCAM/STCAM reversal below would not even be the right kind of
++    // transform for it. Rather than guess, a table on one of these modes that needs
++    // a priority (i.e. declares a Ternary/Range/Optional match field) is rejected
++    // explicitly until that mode's actual semantics are confirmed and validated.
++    fn priority_width_bits(&self) -> Result<u32, TableError> {
++        const TABLE_MODE_STCAM: u32 = 1;
++        const TABLE_MODE_TCAM: u32 = 2;
++        const CAM_PRIORITY_SIZE_DEFAULT: u8 = 0xFF;
++        let cam = &self.schema.config.cam_config;
++        let width = if cam.priority_size_bits != CAM_PRIORITY_SIZE_DEFAULT {
++            cam.priority_size_bits as u32
++        } else {
++            match self.schema.config.mode {
++                TABLE_MODE_TCAM => Self::clog2(cam.num_entries.max(1)),
++                TABLE_MODE_STCAM => Self::clog2(u32::from(cam.num_masks).max(1)),
++                other => return Err(TableError::Unimplemented(format!(
++                    "VNP4 driver documentation defines a default CAM priority field width only for TCAM (by NumEntries) and STCAM (by NumMasks); table mode {} with a priority-bearing match field is not supported", other
++                ))),
++            }
++        };
++        if width > 32 {
++            return Err(TableError::Unimplemented(format!("CAM priority field width {} bits exceeds the 32-bit driver priority parameter", width)));
++        }
++        Ok(width)
++    }
++
+     fn validate_priority(&self, priority: i32) -> Result<u32, TableError> {
+         if self.needs_priority() {
+-            if priority <= 0 { return Err(TableError::InvalidArgument("priority must be positive for Ternary, Range, or Optional tables".into())); }
+-            Ok(i32::MAX as u32 - priority as u32)
++            let width = self.priority_width_bits()?;
++            // VNP4 represents priority as a fixed-width hardware field where the
++            // lowest value wins (see stcam.h/tcam.h insert() docs). P4Runtime's
++            // convention is the opposite: higher priority value wins. Map the full
++            // representable driver range to P4Runtime priorities 1..=2^width,
++            // highest P4Runtime priority -> driver priority 0 (unconditional winner),
++            // lowest P4Runtime priority (1) -> the highest driver priority value.
++            let max_driver_priority: u32 = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
++            let max_p4runtime_priority = i64::from(max_driver_priority) + 1;
++            if priority <= 0 || i64::from(priority) > max_p4runtime_priority {
++                return Err(TableError::InvalidArgument(format!(
++                    "priority must be in [1, {}] for this table (VNP4 CAM priority field is {} bits wide)", max_p4runtime_priority, width
++                )));
++            }
++            Ok(max_driver_priority - (priority as u32 - 1))
+         } else if priority != 0 {
+             Err(TableError::InvalidArgument("priority must be zero for Exact/LPM-only tables".into()))
+         } else { Ok(0) }
+@@ -490,6 +551,15 @@ mod tests {
+         (table, driver)
+     }
+ 
++    // ternary_table() clones the standard-table fixture (NumEntries=4096,
++    // PrioritySizeBits=0xFF default sentinel), so its default TCAM priority width
++    // is clog2(4096)=12 bits unless overridden here.
++    fn ternary_table_sized(num_entries: u32) -> (Table, Arc<MockDriver>) {
++        let (mut table, driver) = ternary_table();
++        table.schema.config.cam_config.num_entries = num_entries;
++        (table, driver)
++    }
++
+     fn masked_table(kind: crate::target::program::MatchType, format: &str) -> (Table, Arc<MockDriver>) {
+         let (mut table, driver) = test_table();
+         table.schema.config.mode = 2;
+@@ -595,12 +665,16 @@ mod tests {
+ 
+     #[test]
+     fn ternary_key_is_canonical_and_priority_direction_is_reversed() {
++        // NumEntries=4096 (standard-table fixture) -> default TCAM priority width
++        // clog2(4096)=12 bits -> max driver priority 4095. P4Runtime priority 7
++        // maps to driver priority 4095 - (7-1) = 4089 (lowest-wins hardware value,
++        // not the unconditional-winner near-i32::MAX value the pre-fix formula gave).
+         let (mut table, driver) = ternary_table();
+         table.insert(ternary_entry([0x12, 0x34, 0x56, 0x78, 0x9a, 0xff], [0xff, 0xff, 0xff, 0xff, 0xf0, 0x00], 7)).unwrap();
+         let state = driver.0.lock().unwrap();
+         assert_eq!(state.last_key, [0x12, 0x34, 0x56, 0x78, 0x90, 0x00]);
+         assert_eq!(state.last_mask, [0xff, 0xff, 0xff, 0xff, 0xf0, 0x00]);
+-        assert_eq!(state.last_priority, i32::MAX as u32 - 7);
++        assert_eq!(state.last_priority, 4089);
+     }
+ 
+     #[test]
+@@ -618,6 +692,71 @@ mod tests {
+         assert!(matches!(table.insert(ternary_entry([1;6], [0xff;6], 0)), Err(TableError::InvalidArgument(_))));
+     }
+ 
++    #[test]
++    fn tcam_priority_width_matches_clog2_num_entries_64_entry_hardware_case() {
++        // Reproduces the real-hardware boundary confirmed in 08-5o-2 by binary
++        // probing an actual 64-entry VNP4 TCAM: driver priority 0 and 63 succeed,
++        // driver priority 255/1023/... fail with XIL_VITIS_NET_P4_CAM_ERR_WRONG_PRIO_WIDTH.
++        // clog2(64)=6 bits -> max driver priority 63 -> valid P4Runtime range [1,64].
++        let (table, _) = ternary_table_sized(64);
++        assert_eq!(table.priority_width_bits().unwrap(), 6);
++        assert_eq!(table.validate_priority(1).unwrap(), 63);
++        assert_eq!(table.validate_priority(64).unwrap(), 0);
++        assert!(matches!(table.validate_priority(0), Err(TableError::InvalidArgument(_))));
++        assert!(matches!(table.validate_priority(65), Err(TableError::InvalidArgument(_))));
++        assert!(matches!(table.validate_priority(-1), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn tcam_priority_width_scales_with_non_power_of_two_num_entries() {
++        // clog2(100) = 7 (64 < 100 <= 128) -> max driver priority 127.
++        let (table, _) = ternary_table_sized(100);
++        assert_eq!(table.priority_width_bits().unwrap(), 7);
++        assert_eq!(table.validate_priority(1).unwrap(), 127);
++        assert_eq!(table.validate_priority(128).unwrap(), 0);
++        assert!(matches!(table.validate_priority(129), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn explicit_priority_size_bits_overrides_the_num_entries_default() {
++        // A P4 compiler-forced PrioritySizeBits (not the 0xFF default sentinel)
++        // must be used as-is, regardless of NumEntries.
++        let (mut table, _) = ternary_table_sized(4096);
++        table.schema.config.cam_config.priority_size_bits = 4;
++        assert_eq!(table.priority_width_bits().unwrap(), 4);
++        assert_eq!(table.validate_priority(1).unwrap(), 15);
++        assert_eq!(table.validate_priority(16).unwrap(), 0);
++        assert!(matches!(table.validate_priority(17), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn stcam_priority_width_is_driven_by_num_masks_not_num_entries() {
++        // STCAM's documented default priority width is clog2(NumMasks), a
++        // different CamConfig field from TCAM's clog2(NumEntries). Using a large
++        // NumEntries with a small NumMasks must not fall back to the TCAM rule.
++        let (mut table, _) = ternary_table_sized(4096);
++        table.schema.config.mode = 1; // STCAM
++        table.schema.config.cam_config.num_masks = 4;
++        assert_eq!(table.priority_width_bits().unwrap(), 2);
++        assert_eq!(table.validate_priority(1).unwrap(), 3);
++        assert_eq!(table.validate_priority(4).unwrap(), 0);
++        assert!(matches!(table.validate_priority(5), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn priority_bearing_modes_without_a_documented_default_width_are_rejected() {
++        // BCAM(0), DCAM(3), TinyBCAM(4) and TinyTCAM(5) have no VNP4-documented
++        // default priority width rule (TinyTCAM's "priority" is a literal
++        // entry-slot index, not a priority-ordering value at all). A table on one
++        // of these modes that still declares a priority-bearing match field must
++        // fail explicitly rather than silently reuse the TCAM/STCAM formula.
++        for mode in [0u32, 3, 4, 5] {
++            let (mut table, _) = ternary_table_sized(64);
++            table.schema.config.mode = mode;
++            assert!(matches!(table.validate_priority(1), Err(TableError::Unimplemented(_))), "mode {mode} should be rejected");
++        }
++    }
++
+     #[test]
+     fn lpm_generates_care_mask_and_canonical_key() {
+         let (table, _) = masked_table(crate::target::program::MatchType::Lpm, "48p");
+diff --git a/src/target/p4info.rs b/src/target/p4info.rs
+index 4065a5d..23814ca 100644
+--- a/src/target/p4info.rs
++++ b/src/target/p4info.rs
+@@ -46,9 +46,15 @@ struct JsonP4Info {
+ #[serde(deny_unknown_fields)]
+ struct JsonPkgInfo { arch: String }
+ 
++// core.p4's built-in NoAction is declared as `@noWarn("unused") action NoAction() {}`.
++// The VNP4 P4 compiler preserves this as an `annotations` array on the action's
++// P4Info preamble. Any P4-16 action/table/register/counter declaration carrying a
++// `@`-annotation will do the same. This field must be accepted, rather than
++// rejected by deny_unknown_fields, and carried through to the in-memory Preamble
++// so that GetForwardingPipelineConfig serves it back unchanged.
+ #[derive(Deserialize)]
+ #[serde(deny_unknown_fields)]
+-struct JsonPreamble { id: u32, name: String, alias: String }
++struct JsonPreamble { id: u32, name: String, alias: String, #[serde(default)] annotations: Vec<String> }
+ 
+ #[derive(Deserialize)]
+ #[serde(deny_unknown_fields)]
+@@ -108,7 +114,7 @@ struct JsonBitstringTypeSpec { bit: JsonBitTypeSpec }
+ struct JsonBitTypeSpec { bitwidth: i32 }
+ 
+ fn preamble(value: JsonPreamble) -> Preamble {
+-    Preamble { id: value.id, name: value.name, alias: value.alias, ..Default::default() }
++    Preamble { id: value.id, name: value.name, alias: value.alias, annotations: value.annotations, ..Default::default() }
+ }
+ 
+ pub fn load_json<P: AsRef<Path>>(path: P) -> Result<P4Info, P4InfoError> {
+@@ -267,8 +273,23 @@ pub fn align_target_config(target: &mut TargetConfigSchema, p4info: &P4Info) ->
+         for (old_id, mut action) in std::mem::take(&mut table.config.action_list) {
+             action.driver_index = action.generated_driver_index.unwrap_or(old_id);
+             let short = action.name_string.to_str().map_err(|_| P4InfoError::Invalid("non-UTF8 action name".into()))?;
+-            let full = format!("{}.{}", prefix, short);
+-            let matches: Vec<&Action> = actions.values().copied().filter(|a| a.preamble.as_ref().map(|p| p.name.as_str()) == Some(full.as_str()) && refs.contains(&a.preamble.as_ref().unwrap().id)).collect();
++            let qualified = format!("{}.{}", prefix, short);
++            let find_by_name = |wanted: &str| -> Vec<&Action> {
++                actions.values().copied().filter(|a| a.preamble.as_ref().map(|p| p.name.as_str()) == Some(wanted) && refs.contains(&a.preamble.as_ref().unwrap().id)).collect()
++            };
++            // A P4-16 action declared inside this table's own control block is
++            // qualified in P4Info as "<control>.<action>" (handled above).
++            // An action declared outside any control (e.g. core.p4's
++            // NoAction) keeps its bare name in P4Info with no prefix at
++            // all. Only fall back to the bare name when the qualified form
++            // has zero matches, so every previously-working lookup is
++            // unaffected and an ambiguous/incorrect qualified match is
++            // still rejected as before.
++            let mut matches = find_by_name(&qualified);
++            let full = if matches.is_empty() {
++                let bare = find_by_name(short);
++                if !bare.is_empty() { matches = bare; short.to_string() } else { qualified }
++            } else { qualified };
+             if matches.len() != 1 { return Err(P4InfoError::Invalid(format!("action '{}' has {} P4Info matches", full, matches.len()))); }
+             let p4action = matches[0];
+             let action_id = p4action.preamble.as_ref().unwrap().id;
+@@ -496,6 +517,41 @@ mod tests {
+         assert!(serde_json::from_str::<JsonP4Info>(json).is_err());
+     }
+ 
++    #[test]
++    fn action_preamble_with_annotations_is_accepted() {
++        // Mirrors the 08-5o-2 ternary_probe.p4 v1 real-hardware failure: core.p4's
++        // NoAction is declared `@noWarn("unused") action NoAction() {}`, and the
++        // VNP4 P4 compiler preserves that as an `annotations` array on the action's
++        // P4Info preamble. Before this fix, the Server rejected any P4Info
++        // containing this field with "unknown field `annotations`" and failed to
++        // start, even though the P4Info itself was a correct compiler output.
++        let json = r#"{
++            "pkgInfo": {"arch": "xsa"},
++            "actions": [
++                {"preamble": {"id": 21257015, "name": "NoAction", "alias": "NoAction", "annotations": ["@noWarn(\"unused\")"]}},
++                {"preamble": {"id": 24735023, "name": "TernaryProbeProcessing.mark_hit", "alias": "mark_hit"},
++                 "params": [{"id": 1, "name": "tag", "bitwidth": 8}]}
++            ],
++            "typeInfo": {}
++        }"#;
++        let p4info = load_json_from_value(json).unwrap();
++        assert_eq!(p4info.actions.len(), 2);
++        assert_eq!(p4info.actions[0].preamble.as_ref().unwrap().name, "NoAction");
++        // GetForwardingPipelineConfig must serve the annotation back unchanged
++        // (not silently drop it), so that the Server's reported P4Info stays
++        // consistent with the package's P4Info file.
++        assert_eq!(p4info.actions[0].preamble.as_ref().unwrap().annotations, vec!["@noWarn(\"unused\")".to_string()]);
++        assert_eq!(p4info.actions[1].params.len(), 1);
++    }
++
++    #[test]
++    fn preamble_unknown_field_other_than_annotations_is_still_rejected() {
++        let json = r#"{"pkgInfo": {"arch": "xsa"}, "actions": [
++            {"preamble": {"id": 1, "name": "a", "alias": "a", "unexpectedField": true}}
++        ], "typeInfo": {}}"#;
++        assert!(load_json_from_value(json).is_err());
++    }
++
+     #[test]
+     fn raw_counter_only_p4info_aligns_when_fixtures_are_present() {
+         let (Ok(p4_path), Ok(target_path)) = (env::var("VNP4_COUNTER_ONLY_P4INFO_JSON"), env::var("VNP4_COUNTER_ONLY_TARGET_CONFIG_JSON")) else { return; };
+@@ -508,6 +564,23 @@ mod tests {
+         assert_eq!(target.counter_list.len(), p4.counters.len());
+     }
+ 
++    #[test]
++    fn globally_scoped_action_aligns_by_bare_name_when_fixtures_are_present() {
++        // 08-5o-2aで発見: core.p4のNoActionのようにcontrol block外で宣言された
++        // actionは、P4InfoのPreamble.nameがbare name（例: "NoAction"）のまま
++        // prefixされない。本fixtureは実機でbuildしたternary_probe.p4 v1
++        // (NoAction版、08-5o-2a)のP4Info/TargetConfigである。
++        let (Ok(p4_path), Ok(target_path)) = (env::var("VNP4_GLOBAL_ACTION_P4INFO_JSON"), env::var("VNP4_GLOBAL_ACTION_TARGET_CONFIG_JSON")) else { return; };
++        let p4 = load_json(p4_path).unwrap();
++        let noaction = p4.actions.iter().find(|a| a.preamble.as_ref().unwrap().name == "NoAction").expect("fixture must declare bare-named NoAction");
++        assert!(!noaction.preamble.as_ref().unwrap().name.contains('.'));
++        let mut target = TargetConfigSchema::load_json(target_path).unwrap();
++        align_target_config(&mut target, &p4).unwrap();
++        assert_eq!(target.table_list.len(), 1);
++        let table = target.table_list.values().next().unwrap();
++        assert!(table.config.action_list.values().any(|a| a.id == noaction.preamble.as_ref().unwrap().id));
++    }
++
+     fn load_json_from_value(json: &str) -> Result<P4Info, P4InfoError> {
+         let path = std::env::temp_dir().join(format!("p4fab-p4info-test-{}-{}.json", std::process::id(), line!()));
+         std::fs::write(&path, json).unwrap();

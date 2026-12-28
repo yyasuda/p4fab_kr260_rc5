@@ -1,0 +1,143 @@
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -255,8 +255,28 @@
+     //   - TCAM:  default priority width = clog2(NumEntries)   ("applies to TCAM only"
+     //     per CamConfig.PrioritySizeBits's own doc comment in cam_top.h; confirmed by
+     //     real-hardware probing in 08-5o-2 for a 64-entry TCAM table: exactly 6 bits).
+-    //   - STCAM: default priority width = clog2(NumMasks), NOT NumEntries (explicitly
+-    //     documented separately from TCAM; NumMasks is a distinct CamConfig field).
++    //   - STCAM: driver/cam.h documents this as clog2(NumMasks), separately from TCAM.
++    //     08-5o-6 found this documented rule does not hold for STCAM's *explicit*
++    //     priority path (a Ternary/Range/Optional match field, i.e. needs_priority()
++    //     == true, as opposed to the single-LPM-field implicit-priority path handled
++    //     separately by lpm_priority_field_width()): building two real 64-entry STCAM
++    //     tables that differed only in NumMasks (8 vs 4) and probing both directly
++    //     through the VNP4 driver (bypassing this Server entirely) showed XilVitisNetP4TableInsert
++    //     accepting, and XilVitisNetP4TableGetByKey reading back, the exact same
++    //     driver-priority wrap boundary (mod 64) in both configurations -- i.e. the
++    //     real field width tracks NumEntries, not NumMasks, identically to the TCAM
++    //     rule and to the LPM-path finding already made in 08-5o-3e. A real packet
++    //     sent through two overlapping entries confirmed the lower driver-priority
++    //     value (the VNP4 "wins" value) produces the winning action, as expected.
++    //     Before this fix, a client-supplied P4Runtime priority above 8 (clog2(8)=3
++    //     bits) was rejected by this function's old clog2(NumMasks) formula even
++    //     though the real hardware accepts and correctly resolves priorities up to
++    //     64 -- confirmed on real hardware with the pre-fix Server (see
++    //     p4fab-builds/08-5o-6-stcam-explicit-priority-validation/HARDWARE_TEST_RESULTS.md).
++    //     NumMasks therefore no longer governs this branch at all: like
++    //     lpm_priority_field_width(), it continues to gate a separate, independent
++    //     hardware limit (the number of distinct masks STCAM can hold concurrently),
++    //     unrelated to priority field width.
+     // No default-width rule is documented for BCAM, DCAM, TinyBCAM or TinyTCAM.
+     // TinyTCAM in particular uses "priority" as a literal entry-slot index assigned
+     // by the caller (tiny_cam.h, "Priority specifies the entry number of a
+@@ -273,12 +293,14 @@
+         // CamConfig.PrioritySizeBits's own doc comment (cam_top.h) says it
+         // "applies to TCAM only", and the XIL_VITIS_NET_P4_CAM_PRIORITY_SIZE_DEFAULT
+         // sentinel's doc likewise says it "Configures the TCAM to automatically
+-        // compute the size of the priority field" -- neither mentions STCAM. So an
+-        // explicit (non-default) PrioritySizeBits value is only meaningful for
+-        // TCAM: honor it there, but for STCAM it must be ignored (width is always
+-        // clog2(NumMasks)), and for any other mode the field does not apply at
+-        // all, so an explicit value must not bypass the mode check below the way
+-        // the 08-5o-2a version of this function did.
++        // compute the size of the priority field" -- neither mentions STCAM. 08-5o-6
++        // did not test a P4-compiler-forced explicit PrioritySizeBits on STCAM (every
++        // real STCAM table built so far leaves it at the default sentinel), so an
++        // explicit (non-default) value is still only honored for TCAM here; for
++        // STCAM it continues to be ignored in favor of the NumEntries-derived
++        // default, and for any other mode the field does not apply at all, so an
++        // explicit value must not bypass the mode check below the way the 08-5o-2a
++        // version of this function did.
+         let width = match self.schema.config.mode {
+             TABLE_MODE_TCAM => {
+                 if cam.priority_size_bits != CAM_PRIORITY_SIZE_DEFAULT {
+@@ -287,9 +309,9 @@
+                     Self::clog2(cam.num_entries.max(1))
+                 }
+             }
+-            TABLE_MODE_STCAM => Self::clog2(u32::from(cam.num_masks).max(1)),
++            TABLE_MODE_STCAM => Self::clog2(cam.num_entries.max(1)),
+             other => return Err(TableError::Unimplemented(format!(
+-                "VNP4 driver documentation defines a default CAM priority field width only for TCAM (by NumEntries) and STCAM (by NumMasks); table mode {} with a priority-bearing match field is not supported", other
++                "VNP4 driver documentation defines a default CAM priority field width only for TCAM and STCAM (both by NumEntries, confirmed on real hardware for STCAM in 08-5o-6); table mode {} with a priority-bearing match field is not supported", other
+             ))),
+         };
+         if width > 32 {
+@@ -1021,17 +1043,42 @@
+     }
+ 
+     #[test]
+-    fn stcam_priority_width_is_driven_by_num_masks_not_num_entries() {
+-        // STCAM's documented default priority width is clog2(NumMasks), a
+-        // different CamConfig field from TCAM's clog2(NumEntries). Using a large
+-        // NumEntries with a small NumMasks must not fall back to the TCAM rule.
+-        let (mut table, _) = ternary_table_sized(4096);
++    fn stcam_priority_width_is_driven_by_num_entries_not_num_masks() {
++        // 08-5o-6: real-hardware probing (two 64-entry STCAM tables differing only
++        // in NumMasks, 8 vs 4) showed the driver-priority wrap boundary is the same
++        // (mod 64) in both, and unaffected by NumMasks. The documented
++        // clog2(NumMasks) rule in driver/cam.h does not hold for the explicit
++        // (Ternary/Range/Optional match field) priority path -- STCAM's real
++        // default priority width tracks NumEntries, exactly like TCAM. A large
++        // NumMasks with a small NumEntries must not use NumMasks at all.
++        let (mut table, _) = ternary_table_sized(16);
+         table.schema.config.mode = 1; // STCAM
+-        table.schema.config.cam_config.num_masks = 4;
+-        assert_eq!(table.priority_width_bits().unwrap(), 2);
+-        assert_eq!(table.validate_priority(1).unwrap(), 3);
+-        assert_eq!(table.validate_priority(4).unwrap(), 0);
+-        assert!(matches!(table.validate_priority(5), Err(TableError::InvalidArgument(_))));
++        table.schema.config.cam_config.num_masks = 255;
++        assert_eq!(table.priority_width_bits().unwrap(), 4);
++        assert_eq!(table.validate_priority(1).unwrap(), 15);
++        assert_eq!(table.validate_priority(16).unwrap(), 0);
++        assert!(matches!(table.validate_priority(17), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn stcam_priority_width_matches_clog2_num_entries_64_entry_hardware_case() {
++        // Reproduces the real-hardware boundary confirmed in 08-5o-6 by directly
++        // probing an actual 64-entry, num_masks=8 STCAM table through the VNP4
++        // driver (bypassing this Server): driver priority 0 and 63 are accepted
++        // and read back unchanged; 64 wraps to 0, 65 wraps to 1, 127 wraps to 63,
++        // confirming a 6-bit (clog2(64)) field, not the 3-bit (clog2(8))
++        // clog2(NumMasks) value the pre-fix formula would have produced. A real
++        // packet sent through two overlapping entries (driver priority 5 vs 60)
++        // confirmed the lower driver-priority entry's action wins, as expected.
++        let (mut table, _) = ternary_table_sized(64);
++        table.schema.config.mode = 1; // STCAM
++        table.schema.config.cam_config.num_masks = 8;
++        assert_eq!(table.priority_width_bits().unwrap(), 6);
++        assert_eq!(table.validate_priority(1).unwrap(), 63);
++        assert_eq!(table.validate_priority(64).unwrap(), 0);
++        assert!(matches!(table.validate_priority(0), Err(TableError::InvalidArgument(_))));
++        assert!(matches!(table.validate_priority(65), Err(TableError::InvalidArgument(_))));
++        assert!(matches!(table.validate_priority(-1), Err(TableError::InvalidArgument(_))));
+     }
+ 
+     #[test]
+@@ -1040,16 +1087,16 @@
+         // "applies to TCAM only"; the 08-5o-2a version of priority_width_bits()
+         // did not check table mode before honoring an explicit (non-default)
+         // PrioritySizeBits value, so an STCAM table with a stray explicit value
+-        // would have incorrectly used it instead of clog2(NumMasks). It must be
+-        // ignored for STCAM.
+-        let (mut table, _) = ternary_table_sized(4096);
++        // would have incorrectly used it instead of the NumEntries-derived
++        // default. It must still be ignored for STCAM after the 08-5o-6 fix.
++        let (mut table, _) = ternary_table_sized(16);
+         table.schema.config.mode = 1; // STCAM
+         table.schema.config.cam_config.num_masks = 4;
+         table.schema.config.cam_config.priority_size_bits = 7; // must be ignored, not used as width
+-        assert_eq!(table.priority_width_bits().unwrap(), 2);
+-        assert_eq!(table.validate_priority(1).unwrap(), 3);
+-        assert_eq!(table.validate_priority(4).unwrap(), 0);
+-        assert!(matches!(table.validate_priority(5), Err(TableError::InvalidArgument(_))));
++        assert_eq!(table.priority_width_bits().unwrap(), 4);
++        assert_eq!(table.validate_priority(1).unwrap(), 15);
++        assert_eq!(table.validate_priority(16).unwrap(), 0);
++        assert!(matches!(table.validate_priority(17), Err(TableError::InvalidArgument(_))));
+     }
+ 
+     #[test]

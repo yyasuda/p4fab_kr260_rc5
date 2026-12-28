@@ -1,0 +1,595 @@
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+index 6205167..c530d32 100644
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -36,6 +36,20 @@ fn normalize_value(value: &[u8], bitwidth: u32, kind: &str) -> Result<Vec<u8>, T
+     Ok(normalized)
+ }
+ 
++fn width_mask(bitwidth: u32) -> Vec<u8> {
++    let mut value = vec![0xff; bitwidth.div_ceil(8) as usize];
++    let unused = value.len() as u32 * 8 - bitwidth;
++    if unused != 0 { value[0] >>= unused; }
++    value
++}
++
++fn normalize_field_value(value: &[u8], bitwidth: u32, kind: &str) -> Result<Vec<u8>, TableError> {
++    if value.len() != bitwidth.div_ceil(8) as usize {
++        return Err(TableError::InvalidArgument(format!("{} length {} does not match {} bits", kind, value.len(), bitwidth)));
++    }
++    normalize_value(value, bitwidth, kind)
++}
++
+ fn pack_lsb_aligned(parts: &[(&[u8], u32)], total_bits: u32) -> Result<Vec<u8>, TableError> {
+     let used_bits = parts.iter().try_fold(0u32, |sum, (_, width)| sum.checked_add(*width))
+         .ok_or_else(|| TableError::InvalidArgument("packed width overflow".into()))?;
+@@ -61,34 +75,44 @@ fn pack_lsb_aligned(parts: &[(&[u8], u32)], total_bits: u32) -> Result<Vec<u8>,
+ }
+ 
+ trait TableDriver: std::fmt::Debug + Send + Sync {
+-    fn insert(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
+-    fn update(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
+-    fn delete(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
++    fn insert(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, mask: *mut u8, priority: u32, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
++    fn update(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, mask: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
++    fn delete(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, mask: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
+ }
+ 
+ #[derive(Debug)]
+ struct Vnp4TableDriver;
+ 
+ impl TableDriver for Vnp4TableDriver {
+-    fn insert(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
+-        unsafe { XilVitisNetP4TableInsert(context, key, null_mut(), 0, action_id, parameter) }
++    fn insert(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, mask: *mut u8, priority: u32, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        unsafe { XilVitisNetP4TableInsert(context, key, mask, priority, action_id, parameter) }
+     }
+ 
+-    fn update(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
+-        unsafe { XilVitisNetP4TableUpdate(context, key, null_mut(), action_id, parameter) }
++    fn update(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, mask: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        unsafe { XilVitisNetP4TableUpdate(context, key, mask, action_id, parameter) }
+     }
+ 
+-    fn delete(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
+-        unsafe { XilVitisNetP4TableDelete(context, key, null_mut()) }
++    fn delete(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, mask: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        unsafe { XilVitisNetP4TableDelete(context, key, mask) }
+     }
+ }
+ 
+ struct PreparedEntry {
+     key: Vec<u8>,
++    mask: Vec<u8>,
++    identity: Vec<u8>,
++    driver_priority: u32,
+     action_id: u32,
+     action_parameter: Vec<u8>,
+ }
+ 
++struct PreparedMatch {
++    key: Vec<u8>,
++    mask: Vec<u8>,
++    identity: Vec<u8>,
++    driver_priority: u32,
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Table {
+     pub schema: TargetTableConfigSchema,
+@@ -98,6 +122,24 @@ pub struct Table {
+ }
+ 
+ impl Table {
++    fn masked(&self) -> bool { matches!(self.schema.config.mode, 1 | 2 | 5) }
++
++    fn mask_ptr(mask: &[u8]) -> *mut u8 {
++        if mask.is_empty() { null_mut() } else { mask.as_ptr() as *mut u8 }
++    }
++
++    fn needs_priority(&self) -> bool {
++        self.schema.match_field_list.values().any(|f| !matches!(f.match_type, crate::target::program::MatchType::Exact | crate::target::program::MatchType::Lpm))
++    }
++
++    fn validate_priority(&self, priority: i32) -> Result<u32, TableError> {
++        if self.needs_priority() {
++            if priority <= 0 { return Err(TableError::InvalidArgument("priority must be positive for Ternary, Range, or Optional tables".into())); }
++            Ok(i32::MAX as u32 - priority as u32)
++        } else if priority != 0 {
++            Err(TableError::InvalidArgument("priority must be zero for Exact/LPM-only tables".into()))
++        } else { Ok(0) }
++    }
+     pub fn new(schema: TargetTableConfigSchema, target_context: *mut XilVitisNetP4TargetCtx) -> Result<Self, TableError> {
+         let mut table_context_ptr: *mut XilVitisNetP4TableCtx = null_mut();
+         let code = unsafe { XilVitisNetP4TargetGetTableByName(target_context, schema.name_string.as_ptr() as *mut c_char, &mut table_context_ptr as *mut *mut XilVitisNetP4TableCtx) };
+@@ -128,17 +170,13 @@ impl Table {
+         if filter.table_id != 0 && filter.table_id != self.schema.id {
+             return Err(TableError::InvalidArgument(format!("filter table ID {} does not match table {}", filter.table_id, self.schema.id)));
+         }
+-        if filter.priority != 0 {
+-            return Err(TableError::InvalidArgument("priority filter is not valid for the Exact TinyBCAM table".into()));
+-        }
++        if filter.priority != 0 { self.validate_priority(filter.priority)?; }
+         if filter.is_default_action {
+-            return Err(TableError::Unimplemented("default entry reads are not supported".into()));
+-        }
+-        if filter.action.is_some() {
+-            return Err(TableError::Unimplemented("action filters are not supported".into()));
+-        }
+-        if filter.controller_metadata != 0 || !filter.metadata.is_empty() {
+-            return Err(TableError::Unimplemented("metadata filters are not supported".into()));
++            if !filter.r#match.is_empty() || filter.priority != 0 { return Err(TableError::InvalidArgument("default entry filter must not include match or priority".into())); }
++            let default_schema = &self.schema.config.action_list[&self.schema.default_action_id];
++            if !default_schema.param_list.is_empty() { return Err(TableError::Unimplemented("default action has parameters not represented by generated metadata".into())); }
++            let action = p4runtime::p4::v1::Action { action_id: self.schema.default_action_id, params: Vec::new() };
++            return Ok(vec![TableEntry { table_id: self.schema.id, action: Some(p4runtime::p4::v1::TableAction { r#type: Some(p4runtime::p4::v1::table_action::Type::Action(action)) }), is_default_action: true, ..Default::default() }]);
+         }
+         if filter.meter_config.is_some() || filter.counter_data.is_some() || filter.meter_counter_data.is_some() {
+             return Err(TableError::Unimplemented("direct resource reads are not supported".into()));
+@@ -150,57 +188,79 @@ impl Table {
+             return Err(TableError::InvalidArgument("is_const is response-only and cannot be used as a filter".into()));
+         }
+ 
+-        match self.exact_key(&filter.r#match)? {
+-            None => Ok(self.entries.values().cloned().collect()),
+-            Some(key) => Ok(self.entries.get(&key).cloned().into_iter().collect()),
+-        }
++        let action_id = match &filter.action {
++            None => None,
++            Some(action) => match &action.r#type {
++                Some(p4runtime::p4::v1::table_action::Type::Action(action)) if action.params.is_empty() => Some(action.action_id),
++                _ => return Err(TableError::InvalidArgument("action filter must contain only action_id".into())),
++            },
++        };
++        let candidates: Vec<TableEntry> = match self.prepare_match(&filter.r#match, filter.priority, false)? {
++            None => self.entries.values().cloned().collect(),
++            Some(prepared) if filter.priority != 0 => self.entries.get(&prepared.identity).cloned().into_iter().collect(),
++            Some(prepared) => self.entries.iter().filter(|(id, _)| id.starts_with(&[prepared.key.as_slice(), prepared.mask.as_slice()].concat())).map(|(_, entry)| entry.clone()).collect(),
++        };
++        Ok(candidates.into_iter().filter(|entry| {
++            (filter.priority == 0 || entry.priority == filter.priority)
++                && (filter.controller_metadata == 0 || entry.controller_metadata == filter.controller_metadata)
++                && (filter.metadata.is_empty() || entry.metadata == filter.metadata)
++                && action_id.map_or(true, |wanted| match entry.action.as_ref().and_then(|a| a.r#type.as_ref()) {
++                    Some(p4runtime::p4::v1::table_action::Type::Action(action)) => action.action_id == wanted,
++                    _ => false,
++                })
++        }).collect())
+     }
+ 
+     pub fn insert(&mut self, entry: TableEntry) -> Result<(), TableError> {
++        if entry.is_default_action { return Err(TableError::InvalidArgument("default action cannot be INSERTed".into())); }
+         let prepared = self.prepare_entry(&entry)?;
+-        if self.entries.contains_key(&prepared.key) {
++        if self.entries.contains_key(&prepared.identity) {
+             return Err(TableError::AlreadyExists);
+         }
++        let driver_identity: Vec<u8> = [prepared.key.as_slice(), prepared.mask.as_slice()].concat();
++        if self.entries.keys().any(|identity| identity.starts_with(&driver_identity)) {
++            return Err(TableError::InvalidArgument("VNP4 identifies entries by key and mask; the same key/mask cannot coexist at another priority".into()));
++        }
+         if self.entries.len() >= self.schema.config.cam_config.num_entries as usize {
+             return Err(TableError::ResourceExhausted);
+         }
+         let code = self.driver.insert(
+             self.table_context_ptr.unwrap(),
+             prepared.key.as_ptr() as *mut u8,
++            Self::mask_ptr(&prepared.mask), prepared.driver_priority,
+             prepared.action_id,
+             prepared.action_parameter.as_ptr() as *mut u8,
+         );
+         if code != XIL_VITIS_NET_P4_SUCCESS {
+             return Err(TableError::Driver { name: code_to_name(code), code });
+         }
+-        self.entries.insert(prepared.key, entry);
++        self.entries.insert(prepared.identity, entry);
+         Ok(())
+     }
+ 
+     pub fn modify(&mut self, entry: TableEntry) -> Result<(), TableError> {
++        if entry.is_default_action { return Err(TableError::Unimplemented("VNP4 has no runtime default-action update API".into())); }
+         let prepared = self.prepare_entry(&entry)?;
+-        if !self.entries.contains_key(&prepared.key) {
++        if !self.entries.contains_key(&prepared.identity) {
+             return Err(TableError::NotFoundKey);
+         }
+         let code = self.driver.update(
+             self.table_context_ptr.unwrap(),
+             prepared.key.as_ptr() as *mut u8,
++            Self::mask_ptr(&prepared.mask),
+             prepared.action_id,
+             prepared.action_parameter.as_ptr() as *mut u8,
+         );
+         if code != XIL_VITIS_NET_P4_SUCCESS {
+             return Err(TableError::Driver { name: code_to_name(code), code });
+         }
+-        self.entries.insert(prepared.key, entry);
++        self.entries.insert(prepared.identity, entry);
+         Ok(())
+     }
+ 
+     fn prepare_entry(&self, entry: &TableEntry) -> Result<PreparedEntry, TableError> {
+-        if entry.priority != 0 {
+-            return Err(TableError::InvalidArgument("priority must be zero for the Exact TinyBCAM table".into()));
+-        }
+-        let key = self.exact_key(&entry.r#match)?
+-            .ok_or_else(|| TableError::InvalidArgument("exactly one match field is required".into()))?;
++        let matched = self.prepare_match(&entry.r#match, entry.priority, true)?
++            .ok_or_else(|| TableError::InvalidArgument("a complete match key is required".into()))?;
+ 
+         let table_action = match &entry.action {
+             Some(table_action) => table_action,
+@@ -238,65 +298,78 @@ impl Table {
+             .checked_sub(self.schema.config.action_id_width_bits)
+             .ok_or_else(|| TableError::InvalidArgument("response width is smaller than action ID width".into()))?;
+         let action_param = pack_lsb_aligned(&parts, parameter_bits)?;
+-        Ok(PreparedEntry { key, action_id: action_schema.driver_index, action_parameter: action_param })
++        Ok(PreparedEntry { key: matched.key, mask: matched.mask, identity: matched.identity, driver_priority: matched.driver_priority, action_id: action_schema.driver_index, action_parameter: action_param })
+     }
+ 
+-    fn exact_key(&self, matches: &[FieldMatch]) -> Result<Option<Vec<u8>>, TableError> {
+-        if matches.is_empty() {
+-            return Ok(None);
+-        }
++    fn prepare_match(&self, matches: &[FieldMatch], priority: i32, require_complete: bool) -> Result<Option<PreparedMatch>, TableError> {
++        if matches.is_empty() && !require_complete { return Ok(None) }
+         let mut field_ids = HashSet::new();
+         for field_match in matches {
+             if !field_ids.insert(field_match.field_id) {
+                 return Err(TableError::InvalidArgument(format!("duplicate match field ID {}", field_match.field_id)));
+             }
+         }
+-        let mut supplied = HashMap::new();
++        let mut supplied: HashMap<u32, (Vec<u8>, Vec<u8>)> = HashMap::new();
+         for field_match in matches {
+             let field_schema = self.schema.match_field_list.get(&field_match.field_id)
+                 .ok_or_else(|| TableError::InvalidArgument(format!("unknown match field ID {}", field_match.field_id)))?;
+-            let exact = match &field_match.field_match_type {
+-                Some(p4runtime::p4::v1::field_match::FieldMatchType::Exact(exact)) => exact,
+-                _ => return Err(TableError::InvalidArgument("only Exact match is supported".into())),
+-            };
+             let width = u32::try_from(field_schema.bitwidth)
+                 .map_err(|_| TableError::InvalidArgument("negative match field width".into()))?;
+-            let required_bytes = width.div_ceil(8) as usize;
+-            if exact.value.len() != required_bytes {
+-                return Err(TableError::InvalidArgument(format!("key length {} does not match {} bits", exact.value.len(), width)));
+-            }
+-            normalize_value(&exact.value, width, "match field")?;
+-            supplied.insert(field_match.field_id, exact.value.as_slice());
+-        }
+-        if supplied.len() != self.schema.match_field_list.len() {
+-            return Err(TableError::InvalidArgument(format!("complete Exact key requires {} fields, got {}", self.schema.match_field_list.len(), supplied.len())));
++            let ones = width_mask(width);
++            use p4runtime::p4::v1::field_match::FieldMatchType::*;
++            let (mut key, mask) = match (&field_schema.match_type, &field_match.field_match_type) {
++                (crate::target::program::MatchType::Exact, Some(Exact(v))) => (normalize_field_value(&v.value, width, "Exact")?, ones),
++                (crate::target::program::MatchType::Ternary, Some(Ternary(v))) => {
++                    let key = normalize_field_value(&v.value, width, "Ternary value")?; let mask = normalize_field_value(&v.mask, width, "Ternary mask")?;
++                    if mask.iter().all(|b| *b == 0) { return Err(TableError::InvalidArgument("zero Ternary mask must be omitted".into())); } (key, mask)
++                },
++                (crate::target::program::MatchType::Lpm, Some(Lpm(v))) => {
++                    if v.prefix_len <= 0 || v.prefix_len as u32 > width { return Err(TableError::InvalidArgument("invalid LPM prefix length".into())); }
++                    let key = normalize_field_value(&v.value, width, "LPM value")?; let mut mask = vec![0u8; width.div_ceil(8) as usize];
++                    for bit in 0..v.prefix_len as u32 { let p = mask.len() as u32 * 8 - width + bit; mask[(p/8) as usize] |= 1 << (7-p%8); } (key, mask)
++                },
++                (crate::target::program::MatchType::Range, Some(Range(v))) => {
++                    let low = normalize_field_value(&v.low, width, "Range low")?; let high = normalize_field_value(&v.high, width, "Range high")?;
++                    if low > high { return Err(TableError::InvalidArgument("Range low exceeds high".into())); } (low, high)
++                },
++                (crate::target::program::MatchType::Optional, Some(Optional(v))) => (normalize_field_value(&v.value, width, "Optional")?, ones),
++                _ => return Err(TableError::InvalidArgument(format!("match type does not match field {} schema", field_match.field_id))),
++            };
++            if !matches!(field_schema.match_type, crate::target::program::MatchType::Range) { for (k,m) in key.iter_mut().zip(mask.iter()) { *k &= *m; } }
++            supplied.insert(field_match.field_id, (key, mask));
+         }
+         let mut ordered_fields: Vec<_> = self.schema.match_field_list.values().collect();
+         ordered_fields.sort_by_key(|field| std::cmp::Reverse(field.driver_index));
+-        let parts: Vec<_> = ordered_fields.iter().map(|field| {
+-            (supplied[&field.id], u32::try_from(field.bitwidth).unwrap())
+-        }).collect();
+-        Ok(Some(pack_lsb_aligned(&parts, self.schema.config.key_size_bits)?))
++        let mut values = Vec::new(); let mut masks = Vec::new();
++        for field in &ordered_fields {
++            let width = u32::try_from(field.bitwidth).unwrap();
++            if let Some((key, mask)) = supplied.get(&field.id) { values.push((key.clone(), width)); masks.push((mask.clone(), width)); }
++            else if matches!(field.match_type, crate::target::program::MatchType::Exact) { return Err(TableError::InvalidArgument(format!("missing Exact match field ID {}", field.id))); }
++            else { values.push((vec![0; width.div_ceil(8) as usize], width)); masks.push((if matches!(field.match_type, crate::target::program::MatchType::Range) { width_mask(width) } else { vec![0; width.div_ceil(8) as usize] }, width)); }
++        }
++        let value_parts: Vec<_> = values.iter().map(|(v,w)|(v.as_slice(),*w)).collect(); let mask_parts: Vec<_> = masks.iter().map(|(v,w)|(v.as_slice(),*w)).collect();
++        let key = pack_lsb_aligned(&value_parts, self.schema.config.key_size_bits)?;
++        let mask = if self.masked() { pack_lsb_aligned(&mask_parts, self.schema.config.key_size_bits)? } else { Vec::new() };
++        let driver_priority = self.validate_priority(priority)?;
++        let mut identity = key.clone(); identity.extend_from_slice(&mask); identity.extend_from_slice(&priority.to_be_bytes());
++        Ok(Some(PreparedMatch { key, mask, identity, driver_priority }))
+     }
+ 
+     pub fn delete(&mut self, entry: TableEntry) -> Result<(), TableError> {
+-        if entry.priority != 0 {
+-            return Err(TableError::InvalidArgument("priority must be zero for the Exact TinyBCAM table".into()));
+-        }
+-        let key = self.exact_key(&entry.r#match)?
+-            .ok_or_else(|| TableError::InvalidArgument("exactly one match field is required".into()))?;
++        if entry.is_default_action { return Err(TableError::InvalidArgument("default action cannot be DELETEd".into())); }
++        let matched = self.prepare_match(&entry.r#match, entry.priority, true)?.unwrap();
+ 
+-        if !self.entries.contains_key(&key) {
++        if !self.entries.contains_key(&matched.identity) {
+             return Err(TableError::NotFoundKey);
+         }
+ 
+-        let code = self.driver.delete(self.table_context_ptr.unwrap(), key.as_ptr() as *mut u8);
++        let code = self.driver.delete(self.table_context_ptr.unwrap(), matched.key.as_ptr() as *mut u8, Self::mask_ptr(&matched.mask));
+ 
+         if code != XIL_VITIS_NET_P4_SUCCESS {
+             return Err(TableError::Driver { name: code_to_name(code), code: code });
+         }
+ 
+-        self.entries.remove(&key);
++        self.entries.remove(&matched.identity);
+ 
+         Ok(())
+     }
+@@ -338,6 +411,8 @@ mod tests {
+         key_bytes: usize,
+         parameter_bytes: usize,
+         last_key: Vec<u8>,
++        last_mask: Vec<u8>,
++        last_priority: u32,
+         last_parameter: Vec<u8>,
+         last_action_id: u32,
+     }
+@@ -346,16 +421,18 @@ mod tests {
+     struct MockDriver(Mutex<MockState>);
+ 
+     impl TableDriver for MockDriver {
+-        fn insert(&self, _: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        fn insert(&self, _: *mut XilVitisNetP4TableCtx, key: *mut u8, mask: *mut u8, priority: u32, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
+             let mut state = self.0.lock().unwrap();
+             state.inserts += 1;
+             state.last_key = unsafe { std::slice::from_raw_parts(key, state.key_bytes) }.to_vec();
++            state.last_mask = if mask.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(mask, state.key_bytes) }.to_vec() };
++            state.last_priority = priority;
+             state.last_parameter = unsafe { std::slice::from_raw_parts(parameter, state.parameter_bytes) }.to_vec();
+             state.last_action_id = action_id;
+             XIL_VITIS_NET_P4_SUCCESS
+         }
+ 
+-        fn update(&self, _: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        fn update(&self, _: *mut XilVitisNetP4TableCtx, key: *mut u8, _: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
+             let mut state = self.0.lock().unwrap();
+             state.updates += 1;
+             state.last_key = unsafe { std::slice::from_raw_parts(key, state.key_bytes) }.to_vec();
+@@ -364,7 +441,7 @@ mod tests {
+             state.update_result
+         }
+ 
+-        fn delete(&self, _: *mut XilVitisNetP4TableCtx, _: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        fn delete(&self, _: *mut XilVitisNetP4TableCtx, _: *mut u8, _: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
+             self.0.lock().unwrap().deletes += 1;
+             XIL_VITIS_NET_P4_SUCCESS
+         }
+@@ -403,6 +480,29 @@ mod tests {
+         }
+     }
+ 
++    fn ternary_table() -> (Table, Arc<MockDriver>) {
++        let (mut table, driver) = test_table();
++        table.schema.config.mode = 2;
++        table.schema.config.cam_config.format_string = std::ffi::CString::new("48t").unwrap();
++        table.schema.match_field_list.values_mut().next().unwrap().match_type = crate::target::program::MatchType::Ternary;
++        (table, driver)
++    }
++
++    fn masked_table(kind: crate::target::program::MatchType, format: &str) -> (Table, Arc<MockDriver>) {
++        let (mut table, driver) = test_table();
++        table.schema.config.mode = 2;
++        table.schema.config.cam_config.format_string = std::ffi::CString::new(format).unwrap();
++        table.schema.match_field_list.values_mut().next().unwrap().match_type = kind;
++        (table, driver)
++    }
++
++    fn ternary_entry(value: [u8; 6], mask: [u8; 6], priority: i32) -> TableEntry {
++        let mut result = entry(value, &[1]);
++        result.r#match[0].field_match_type = Some(FieldMatchType::Ternary(p4runtime::p4::v1::field_match::Ternary { value: value.to_vec(), mask: mask.to_vec() }));
++        result.priority = priority;
++        result
++    }
++
+     fn port_value(entry: &TableEntry) -> &[u8] {
+         let TableActionType::Action(action) = entry.action.as_ref().unwrap().r#type.as_ref().unwrap() else { panic!("action") };
+         &action.params[0].value
+@@ -491,6 +591,56 @@ mod tests {
+         assert_eq!(pack_lsb_aligned(&[(&[0x55], 9), (&[0x0a, 0xbc], 12), (&[0x5a], 8)], 29).unwrap(), [0x05, 0x5a, 0xbc, 0x5a]);
+     }
+ 
++    #[test]
++    fn ternary_key_is_canonical_and_priority_direction_is_reversed() {
++        let (mut table, driver) = ternary_table();
++        table.insert(ternary_entry([0x12, 0x34, 0x56, 0x78, 0x9a, 0xff], [0xff, 0xff, 0xff, 0xff, 0xf0, 0x00], 7)).unwrap();
++        let state = driver.0.lock().unwrap();
++        assert_eq!(state.last_key, [0x12, 0x34, 0x56, 0x78, 0x90, 0x00]);
++        assert_eq!(state.last_mask, [0xff, 0xff, 0xff, 0xff, 0xf0, 0x00]);
++        assert_eq!(state.last_priority, i32::MAX as u32 - 7);
++    }
++
++    #[test]
++    fn vnp4_rejects_same_key_mask_at_a_second_priority() {
++        let (mut table, _) = ternary_table();
++        table.insert(ternary_entry([1, 2, 3, 4, 5, 6], [0xff; 6], 10)).unwrap();
++        assert!(matches!(table.insert(ternary_entry([1, 2, 3, 4, 5, 6], [0xff; 6], 20)), Err(TableError::InvalidArgument(_))));
++        assert_eq!(table.entries.len(), 1);
++    }
++
++    #[test]
++    fn ternary_rejects_zero_mask_and_missing_priority() {
++        let (mut table, _) = ternary_table();
++        assert!(matches!(table.insert(ternary_entry([1;6], [0;6], 1)), Err(TableError::InvalidArgument(_))));
++        assert!(matches!(table.insert(ternary_entry([1;6], [0xff;6], 0)), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn lpm_generates_care_mask_and_canonical_key() {
++        let (table, _) = masked_table(crate::target::program::MatchType::Lpm, "48p");
++        let matched = table.prepare_match(&[FieldMatch { field_id: 1, field_match_type: Some(FieldMatchType::Lpm(p4runtime::p4::v1::field_match::Lpm { value: vec![0xaa,0xbb,0xcc,0xdd,0xee,0xff], prefix_len: 20 })) }], 0, true).unwrap().unwrap();
++        assert_eq!(matched.mask, [0xff, 0xff, 0xf0, 0, 0, 0]);
++        assert_eq!(matched.key, [0xaa, 0xbb, 0xc0, 0, 0, 0]);
++    }
++
++    #[test]
++    fn range_uses_low_as_key_and_high_as_driver_mask() {
++        let (table, _) = masked_table(crate::target::program::MatchType::Range, "48r");
++        let matched = table.prepare_match(&[FieldMatch { field_id: 1, field_match_type: Some(FieldMatchType::Range(p4runtime::p4::v1::field_match::Range { low: vec![0,0,0,0,0,3], high: vec![0,0,0,0,0,9] })) }], 5, true).unwrap().unwrap();
++        assert_eq!(matched.key, [0,0,0,0,0,3]);
++        assert_eq!(matched.mask, [0,0,0,0,0,9]);
++    }
++
++    #[test]
++    fn optional_omission_is_wildcard_and_presence_is_exact() {
++        let (table, _) = masked_table(crate::target::program::MatchType::Optional, "48b");
++        let wildcard = table.prepare_match(&[], 3, true).unwrap().unwrap();
++        assert_eq!(wildcard.key, [0;6]); assert_eq!(wildcard.mask, [0;6]);
++        let exact = table.prepare_match(&[FieldMatch { field_id: 1, field_match_type: Some(FieldMatchType::Optional(p4runtime::p4::v1::field_match::Optional { value: vec![1,2,3,4,5,6] })) }], 3, true).unwrap().unwrap();
++        assert_eq!(exact.key, [1,2,3,4,5,6]); assert_eq!(exact.mask, [0xff;6]);
++    }
++
+     #[test]
+     fn multiple_fields_and_parameters_reach_driver_in_schema_order() {
+         let (mut table, driver) = multi_table();
+@@ -566,7 +716,7 @@ mod tests {
+         table.modify(entry(key, &[2])).unwrap();
+         table.modify(entry(key, &[3])).unwrap();
+         assert_eq!(table.entries.len(), 1);
+-        assert_eq!(port_value(table.entries.get(key.as_slice()).unwrap()), &[3]);
++        assert_eq!(port_value(table.entries.values().next().unwrap()), &[3]);
+         assert_eq!(driver.0.lock().unwrap().updates, 2);
+     }
+ 
+@@ -626,7 +776,7 @@ mod tests {
+         table.insert(entry(key, &[1])).unwrap();
+         driver.0.lock().unwrap().update_result = CAM_FULL;
+         assert!(matches!(table.modify(entry(key, &[2])), Err(TableError::Driver { code: CAM_FULL, .. })));
+-        assert_eq!(port_value(table.entries.get(key.as_slice()).unwrap()), &[1]);
++        assert_eq!(port_value(table.entries.values().next().unwrap()), &[1]);
+     }
+ 
+     #[test]
+@@ -703,13 +853,15 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn unsupported_priority_default_and_action_filters_are_not_ignored() {
++    fn priority_default_and_action_filters_are_validated() {
+         let (table, _) = test_table();
+         let priority = TableEntry { table_id: 34371721, priority: 1, ..Default::default() };
+         assert!(matches!(table.read_filtered(&priority), Err(TableError::InvalidArgument(_))));
+         let default_entry = TableEntry { table_id: 34371721, is_default_action: true, ..Default::default() };
+-        assert!(matches!(table.read_filtered(&default_entry), Err(TableError::Unimplemented(_))));
++        let defaults = table.read_filtered(&default_entry).unwrap();
++        assert_eq!(defaults.len(), 1);
++        assert!(defaults[0].is_default_action);
+         let action = TableEntry { table_id: 34371721, action: entry([2, 0, 0, 0, 2, 1], &[1]).action, ..Default::default() };
+-        assert!(matches!(table.read_filtered(&action), Err(TableError::Unimplemented(_))));
++        assert!(matches!(table.read_filtered(&action), Err(TableError::InvalidArgument(_))));
+     }
+ }
+diff --git a/src/target/p4info.rs b/src/target/p4info.rs
+index 197df3f..4fd3a4e 100644
+--- a/src/target/p4info.rs
++++ b/src/target/p4info.rs
+@@ -90,6 +90,10 @@ pub fn load_json<P: AsRef<Path>>(path: P) -> Result<P4Info, P4InfoError> {
+         let match_fields = table.match_fields.into_iter().map(|field| {
+             let match_type = match field.match_type.as_str() {
+                 "EXACT" => P4MatchType::Exact,
++                "LPM" => P4MatchType::Lpm,
++                "TERNARY" => P4MatchType::Ternary,
++                "RANGE" => P4MatchType::Range,
++                "OPTIONAL" => P4MatchType::Optional,
+                 _ => return Err(P4InfoError::Invalid(format!("unsupported match type {}", field.match_type))),
+             };
+             Ok(MatchField { id: field.id, name: field.name, bitwidth: field.bitwidth, r#match: Some(Match::MatchType(match_type as i32)), ..Default::default() })
+@@ -122,7 +126,7 @@ pub fn align_target_config(target: &mut TargetConfigSchema, p4info: &P4Info) ->
+             let matches: Vec<&MatchField> = p4table.match_fields.iter().filter(|p| p.name == field.name).collect();
+             if matches.len() != 1 { return Err(P4InfoError::Invalid(format!("match field '{}' has {} P4Info matches", field.name, matches.len()))); }
+             let p4field = matches[0];
+-            if p4field.bitwidth != field.bitwidth || p4field.r#match != Some(MatchType::Exact.as_match()) { return Err(P4InfoError::Invalid(format!("match field '{}' schema mismatch", field.name))); }
++            if p4field.bitwidth != field.bitwidth || p4field.r#match != Some(field.match_type.as_match()) { return Err(P4InfoError::Invalid(format!("match field '{}' schema mismatch", field.name))); }
+             field.id = p4field.id;
+             field.driver_index = driver_index;
+             if fields.insert(field.id, field).is_some() { return Err(P4InfoError::Invalid("duplicate aligned match field ID".into())); }
+@@ -142,14 +146,27 @@ pub fn align_target_config(target: &mut TargetConfigSchema, p4info: &P4Info) ->
+         }
+         let format = table.config.cam_config.format_string.to_str()
+             .map_err(|_| P4InfoError::Invalid(format!("table '{}' has non-UTF8 format string", table.name)))?;
+-        let format_widths = format.split(':').map(|component| {
+-            component.strip_suffix('c').ok_or_else(|| P4InfoError::Invalid(format!("table '{}' has unsupported format component '{}'", table.name, component)))?
+-                .parse::<i32>().map_err(|_| P4InfoError::Invalid(format!("table '{}' has invalid format component '{}'", table.name, component)))
++        let format_fields = format.split(':').map(|component| {
++            let (width, kind) = component.split_at(component.len().saturating_sub(1));
++            let width = width.parse::<i32>().map_err(|_| P4InfoError::Invalid(format!("table '{}' has invalid format component '{}'", table.name, component)))?;
++            let kind = kind.chars().next().ok_or_else(|| P4InfoError::Invalid(format!("table '{}' has empty format component", table.name)))?;
++            Ok::<(i32, char), P4InfoError>((width, kind))
+         }).collect::<Result<Vec<_>, _>>()?;
+-        let packed_widths: Vec<i32> = packed_fields.iter().map(|field| field.bitwidth).collect();
+-        if format_widths != packed_widths {
++        let packed_formats: Vec<(i32, char)> = packed_fields.iter().map(|field| (field.bitwidth, match field.match_type {
++            MatchType::Exact => 'c', MatchType::Lpm => 'p', MatchType::Ternary => 't',
++            MatchType::Range => 'r', MatchType::Optional => 'b',
++        })).collect();
++        if format_fields != packed_formats {
+             return Err(P4InfoError::Invalid(format!("table '{}' format string does not match Driver field order", table.name)));
+         }
++        let mode = table.config.mode;
++        let masked = matches!(mode, 1 | 2 | 5);
++        if !masked && packed_fields.iter().any(|field| field.match_type != MatchType::Exact) {
++            return Err(P4InfoError::Invalid(format!("table '{}' mode and match types are incompatible", table.name)));
++        }
++        if mode != 2 && packed_fields.iter().any(|field| field.match_type == MatchType::Range) {
++            return Err(P4InfoError::Invalid(format!("table '{}' Range match requires TCAM mode", table.name)));
++        }
+         let prefix = table.name.rsplit_once('.').map(|(p, _)| p).ok_or_else(|| P4InfoError::Invalid(format!("table '{}' is not fully qualified", table.name)))?;
+         let refs: HashSet<u32> = p4table.action_refs.iter().map(|r| r.id).collect();
+         let old_default = table.default_action_id;
+diff --git a/src/target/program/match_type.rs b/src/target/program/match_type.rs
+index c5ccd7b..35c4fd2 100644
+--- a/src/target/program/match_type.rs
++++ b/src/target/program/match_type.rs
+@@ -15,6 +15,7 @@ pub enum MatchType {
+     Lpm,
+     Ternary,
+     Range,
++    Optional,
+ }
+ 
+ impl Display for MatchType {
+@@ -24,6 +25,7 @@ impl Display for MatchType {
+             MatchType::Lpm => "lpm",
+             MatchType::Ternary => "ternary",
+             MatchType::Range => "range",
++            MatchType::Optional => "optional",
+         };
+         write!(f, "{}", s)
+     }
+@@ -38,6 +40,7 @@ impl FromStr for MatchType {
+             "lpm" => Ok(MatchType::Lpm),
+             "ternary" => Ok(MatchType::Ternary),
+             "range" => Ok(MatchType::Range),
++            "optional" => Ok(MatchType::Optional),
+             _ => Err(format!("Invalid match type: {}", s)),
+         }
+     }
+@@ -50,6 +53,7 @@ impl MatchType {
+             MatchType::Lpm => "lpm",
+             MatchType::Ternary => "ternary",
+             MatchType::Range => "range",
++            MatchType::Optional => "optional",
+         }
+     }
+ 
+@@ -59,6 +63,7 @@ impl MatchType {
+             MatchType::Lpm => P4RuntimeMatch::MatchType(P4RuntimeMatchType::Lpm as i32),
+             MatchType::Ternary => P4RuntimeMatch::MatchType(P4RuntimeMatchType::Ternary as i32),
+             MatchType::Range => P4RuntimeMatch::MatchType(P4RuntimeMatchType::Range as i32),
++            MatchType::Optional => P4RuntimeMatch::MatchType(P4RuntimeMatchType::Optional as i32),
+         }
+     }
+ }

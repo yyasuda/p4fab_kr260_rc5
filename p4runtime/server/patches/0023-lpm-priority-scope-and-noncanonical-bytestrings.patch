@@ -1,0 +1,248 @@
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+index 0058fd5..0b255c3 100644
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -149,8 +149,21 @@ impl Table {
+     // p4fab-builds/08-5o-3c-stcam-lpm-priority-correction/RESULT.md). Returns the LPM
+     // field's bitwidth (the value needed by the caller to turn a prefix length into a
+     // driver priority as `width - prefix_len`), or None if this table's configuration
+-    // has not been empirically validated for this correction, in which case the
+-    // pre-existing driver_priority = 0 behavior is left unchanged.
++    // has not been empirically validated for this correction. The caller (prepare_match)
++    // must treat None as "reject this request", not "fall back to driver_priority = 0"
++    // -- see 08-5o-3d-lpm-server-final-qualification/RESULT.md for why the earlier
++    // silent-fallback behavior was itself unsafe for any LPM table outside this scope.
++    //
++    // 08-5o-3d: the hardware actually validated in 08-5o-3c had exactly one match
++    // field in the whole table -- the LPM field itself, with no other field of any
++    // type (Exact included) declared alongside it. Requiring match_field_list.len()
++    // == 1 (rather than merely "at least one Lpm-type field, ignoring any others")
++    // keeps this correction from ever firing for a shape that was not actually put
++    // through a real packet test, and as a side effect guarantees it can never apply
++    // to a table that also has a Ternary/Range/Optional field: any such field would
++    // already make needs_priority() true, but the caller no longer depends on that to
++    // keep mixed-field tables on their own client-supplied priority translation --
++    // this length check is a second, independent guard against the same mistake.
+     //
+     // This is deliberately scoped to exactly what 08-5o-3c measured on real hardware:
+     // STCAM mode, num_masks == 8, a single LPM match field no wider than 32 bits. Real
+@@ -172,10 +185,9 @@ impl Table {
+         const TABLE_MODE_STCAM: u32 = 1;
+         if self.schema.config.mode != TABLE_MODE_STCAM { return None; }
+         if self.schema.config.cam_config.num_masks != Self::LPM_PRIORITY_VALIDATED_NUM_MASKS { return None; }
+-        let mut lpm_fields = self.schema.match_field_list.values()
+-            .filter(|f| matches!(f.match_type, crate::target::program::MatchType::Lpm));
+-        let field = lpm_fields.next()?;
+-        if lpm_fields.next().is_some() { return None; }
++        if self.schema.match_field_list.len() != 1 { return None; }
++        let field = self.schema.match_field_list.values().next()?;
++        if !matches!(field.match_type, crate::target::program::MatchType::Lpm) { return None; }
+         let width = u32::try_from(field.bitwidth).ok()?;
+         if width == 0 || width > Self::LPM_PRIORITY_VALIDATED_MAX_FIELD_BITS { return None; }
+         Some(width)
+@@ -489,16 +501,60 @@ impl Table {
+         let key = pack_lsb_aligned(&value_parts, self.schema.config.key_size_bits)?;
+         let mask = if self.masked() { pack_lsb_aligned(&mask_parts, self.schema.config.key_size_bits)? } else { Vec::new() };
+         let driver_priority = self.validate_priority(priority)?;
+-        // 08-5o-3c: for a table in the validated STCAM/num_masks=8/single-LPM-field
+-        // scope (see lpm_priority_field_width()), derive the driver priority from the
+-        // supplied prefix length instead of the fixed 0 that validate_priority()
+-        // returns for Exact/LPM-only tables, so the longest matching prefix always
+-        // wins. A prefix length omitted from this request (the P4Runtime "don't care"
+-        // / wildcard encoding) is treated as prefix_len 0, i.e. the lowest-specificity,
+-        // highest-driver-priority catch-all.
+-        let driver_priority = match self.lpm_priority_field_width() {
+-            Some(width) => width - lpm_prefix_len.unwrap_or(0),
+-            None => driver_priority,
++        // 08-5o-3c/08-5o-3d: for a table whose only priority-relevant field is LPM
++        // (needs_priority() == false -- no Ternary/Range/Optional field is present, so
++        // the client's own priority is forced to 0 by validate_priority() above and
++        // must stay untouched for any such field), the driver priority must depend on
++        // the supplied prefix length instead of the fixed 0, so the longest matching
++        // prefix always wins on real STCAM hardware. A prefix length omitted from this
++        // request (the P4Runtime "don't care" / wildcard encoding) is treated as
++        // prefix_len 0, i.e. the lowest-specificity, highest-driver-priority catch-all.
++        //
++        // A table with a Ternary/Range/Optional field alongside the LPM field already
++        // has needs_priority() == true, so it keeps using the client-supplied priority
++        // translated by validate_priority() above unconditionally -- this block must
++        // never run for it (08-5o-3d §2: LPM-derived priority must not override the
++        // P4Runtime priority translation for mixed-field tables).
++        //
++        // For an LPM-only table whose configuration falls outside what 08-5o-3c
++        // actually validated on real hardware (lpm_priority_field_width() returns
++        // None), do not silently keep driver_priority = 0: with STCAM's "lowest
++        // priority wins, ties are arbitrary" semantics (PG319), every entry sharing
++        // priority 0 risks wrong longest-prefix-match resolution the moment two
++        // overlapping prefixes are both registered, with no error to signal it. Reject
++        // the request outright instead (08-5o-3d §2), so an unvalidated LPM
++        // configuration fails loudly at registration time rather than forwarding
++        // incorrectly and silently later.
++        // require_complete is true only for prepare_entry() (INSERT/MODIFY) and
++        // delete() -- the paths that actually program the CAM. read_filtered() calls
++        // this with require_complete = false and never looks at driver_priority (it
++        // only uses .identity/.key/.mask), so there is nothing to protect there and
++        // no reason to make an unrelated read fail because of it.
++        //
++        // 08-5o-3d: scoped to STCAM specifically, matching lpm_priority_field_width()'s
++        // own mode check. The priority=0-for-every-entry ambiguity this guards against
++        // was only investigated and confirmed for STCAM (08-5o-3c, PG319's STCAM
++        // section); an LPM-only table on another CAM mode (e.g. TCAM) was never put
++        // through that investigation, so asserting the same "reject if unvalidated"
++        // policy there would be introducing an unreviewed behavior change for a
++        // configuration this round did not study, not applying a confirmed fix. Such a
++        // table keeps the pre-existing driver_priority = 0 fallback, unchanged.
++        const TABLE_MODE_STCAM: u32 = 1;
++        let table_has_lpm_field = require_complete
++            && self.schema.config.mode == TABLE_MODE_STCAM
++            && self.schema.match_field_list.values()
++                .any(|f| matches!(f.match_type, crate::target::program::MatchType::Lpm));
++        let driver_priority = if table_has_lpm_field && !self.needs_priority() {
++            match self.lpm_priority_field_width() {
++                Some(width) => width - lpm_prefix_len.unwrap_or(0),
++                None => return Err(TableError::Unimplemented(format!(
++                    "LPM priority correction has only been validated for an STCAM table with num_masks={} and exactly one LPM match field no wider than {} bits (see p4fab-builds/08-5o-3c-stcam-lpm-priority-correction and 08-5o-3d-lpm-server-final-qualification/RESULT.md); this table's configuration (mode={}, num_masks={}, match_field_count={}) is outside that scope and rejecting the request rather than silently using driver_priority=0, which would risk incorrect longest-prefix-match resolution on real hardware",
++                    Self::LPM_PRIORITY_VALIDATED_NUM_MASKS, Self::LPM_PRIORITY_VALIDATED_MAX_FIELD_BITS,
++                    self.schema.config.mode, self.schema.config.cam_config.num_masks, self.schema.match_field_list.len(),
++                ))),
++            }
++        } else {
++            driver_priority
+         };
+         let mut identity = key.clone(); identity.extend_from_slice(&mask); identity.extend_from_slice(&priority.to_be_bytes());
+         Ok(Some(PreparedMatch { key, mask, identity, driver_priority }))
+@@ -761,6 +817,29 @@ mod tests {
+         assert!(normalize_field_value(&[0, 0, 0, 0, 0x63], 32, "LPM value").is_err());
+     }
+ 
++    // 08-5o-3d §2: the spec's Bytestrings rule is "any length from 1 up to the
++    // required byte count", not just the single shortest canonical form -- an
++    // intermediate length with extra leading zero *bytes* (as opposed to the
++    // already-tested case of dropping to the single shortest length) must also be
++    // accepted, as long as the represented integer still fits the declared bitwidth.
++    // Overflow (nonzero bits beyond the declared width) and the empty string remain
++    // rejected regardless of length.
++    #[test]
++    fn normalize_field_value_accepts_noncanonical_leading_zero_bytes() {
++        assert_eq!(normalize_field_value(&[0x00, 0x05], 32, "LPM value").unwrap(), vec![0, 0, 0, 0x05]);
++        assert_eq!(normalize_field_value(&[0x00, 0x00, 0x05], 32, "LPM value").unwrap(), vec![0, 0, 0, 0x05]);
++        // 9-bit field, required_bytes = 2: a 1-byte value is the canonical short form,
++        // already covered elsewhere; here the 2-byte form additionally carries a
++        // leading zero bit inside the first (partially used) byte, which is legal
++        // padding, not overflow.
++        assert_eq!(normalize_field_value(&[0x00, 0x7f], 9, "LPM value").unwrap(), vec![0, 0x7f]);
++        // Overflow: the only bit used in byte[0] for a 9-bit field is bit 0; setting
++        // any higher bit in that byte exceeds the declared width and must be rejected
++        // even though the value is exactly required_bytes long.
++        assert!(normalize_field_value(&[0x02, 0x00], 9, "LPM value").is_err());
++        assert!(normalize_field_value(&[], 9, "LPM value").is_err());
++    }
++
+     #[test]
+     fn rejects_values_outside_parameter_width() {
+         assert!(normalize_value(&[0x02, 0x00], 9, "parameter").is_err());
+@@ -974,13 +1053,99 @@ mod tests {
+         ));
+     }
+ 
+-    // Configurations outside what 08-5o-3c empirically validated on real hardware (a
+-    // different num_masks, here) must keep the pre-existing driver_priority = 0
+-    // behavior rather than risk an unconfirmed priority-width assumption.
++    // 08-5o-3d: a configuration outside what 08-5o-3c empirically validated on real
++    // hardware (a different num_masks, here) must be rejected outright for an actual
++    // write (require_complete = true), not silently fall back to driver_priority = 0
++    // -- that silent fallback is itself the unsafe behavior this round's patch 0023
++    // removes (08-5o-3d RESULT.md §2): every entry in such a table would otherwise
++    // share driver_priority 0, and STCAM's "lowest priority wins, ties are arbitrary"
++    // (PG319) gives no guarantee the longest prefix wins once two overlapping
++    // prefixes are both registered.
++    #[test]
++    fn stcam_lpm_priority_unvalidated_num_masks_rejected() {
++        let (table, _) = stcam_lpm_table(4, 32);
++        assert!(matches!(
++            table.prepare_match(&[lpm_match(1, vec![0x0a, 0x01, 0x02, 0x03], 32)], 0, true),
++            Err(TableError::Unimplemented(_))
++        ));
++    }
++
++    // The same unvalidated configuration must not block a read: read_filtered() never
++    // consults driver_priority, so there is nothing for the rejection above to protect
++    // there, and failing it anyway would needlessly break Read for a table that could
++    // (in principle, on a Server predating this patch) already hold entries.
+     #[test]
+-    fn stcam_lpm_priority_unvalidated_num_masks_keeps_zero() {
++    fn stcam_lpm_priority_unvalidated_num_masks_read_still_succeeds() {
+         let (table, _) = stcam_lpm_table(4, 32);
+-        let matched = table.prepare_match(&[lpm_match(1, vec![0x0a, 0x01, 0x02, 0x03], 32)], 0, true).unwrap().unwrap();
++        let result = table.prepare_match(&[lpm_match(1, vec![0x0a, 0x01, 0x02, 0x03], 32)], 0, false);
++        assert!(result.is_ok());
++    }
++
++    // 08-5o-3d §2: a table with an LPM field validated in isolation (STCAM,
++    // num_masks=8, one LPM field) must not have its driver priority overridden by the
++    // LPM-derived formula once a Ternary field is also present -- needs_priority() is
++    // true for such a table, so the client's own explicit priority (translated by
++    // validate_priority()) is what must reach the driver, unchanged, exactly as for a
++    // Ternary-only table.
++    #[test]
++    fn stcam_lpm_priority_not_overridden_for_mixed_ternary_table() {
++        let (mut table, _) = stcam_lpm_table(8, 32);
++        {
++            let mut extra = table.schema.match_field_list.values().next().unwrap().clone();
++            extra.id = 2;
++            extra.driver_index = 1;
++            extra.match_type = crate::target::program::MatchType::Ternary;
++            extra.bitwidth = 8;
++            table.schema.match_field_list.insert(2, extra);
++        }
++        table.schema.config.key_size_bits = 40;
++        assert!(table.needs_priority());
++        let without_lpm_fix = table.validate_priority(1).unwrap();
++        let matched = table.prepare_match(&[
++            lpm_match(1, vec![0x0a, 0x01, 0x02, 0x03], 32),
++            FieldMatch { field_id: 2, field_match_type: Some(FieldMatchType::Ternary(p4runtime::p4::v1::field_match::Ternary { value: vec![0x05], mask: vec![0xff] })) },
++        ], 1, true).unwrap().unwrap();
++        assert_eq!(matched.driver_priority, without_lpm_fix);
++    }
++
++    // 08-5o-3d §2: the validated scope requires the LPM field to be the table's only
++    // match field -- an LPM field coexisting with an Exact field was never put through
++    // a real packet test in 08-5o-3c, so it must be rejected on write rather than
++    // silently reuse the single-LPM-field formula or driver_priority = 0.
++    #[test]
++    fn stcam_lpm_with_extra_exact_field_rejected() {
++        let (mut table, _) = stcam_lpm_table(8, 32);
++        {
++            let mut extra = table.schema.match_field_list.values().next().unwrap().clone();
++            extra.id = 2;
++            extra.driver_index = 1;
++            extra.match_type = crate::target::program::MatchType::Exact;
++            extra.bitwidth = 8;
++            table.schema.match_field_list.insert(2, extra);
++        }
++        table.schema.config.key_size_bits = 40;
++        assert!(!table.needs_priority());
++        assert!(matches!(
++            table.prepare_match(&[
++                lpm_match(1, vec![0x0a, 0x01, 0x02, 0x03], 32),
++                FieldMatch { field_id: 2, field_match_type: Some(FieldMatchType::Exact(Exact { value: vec![0x05] })) },
++            ], 0, true),
++            Err(TableError::Unimplemented(_))
++        ));
++    }
++
++    // 08-5o-3d §2: the reject-if-unvalidated guard above is scoped to STCAM
++    // specifically -- an LPM-only table on a different CAM mode (TCAM here) was never
++    // part of 08-5o-3c's investigation, so it must keep the pre-existing
++    // driver_priority = 0 fallback rather than newly start rejecting a configuration
++    // this round never studied. This is the same fixture shape as the pre-existing
++    // lpm_generates_care_mask_and_canonical_key test, just asserting driver_priority
++    // explicitly.
++    #[test]
++    fn stcam_lpm_scope_does_not_reject_lpm_only_table_on_other_cam_modes() {
++        let (table, _) = masked_table(crate::target::program::MatchType::Lpm, "48p");
++        assert_eq!(table.schema.config.mode, 2); // TCAM, not STCAM
++        let matched = table.prepare_match(&[FieldMatch { field_id: 1, field_match_type: Some(FieldMatchType::Lpm(p4runtime::p4::v1::field_match::Lpm { value: vec![0xaa,0xbb,0xcc,0xdd,0xee,0xff], prefix_len: 20 })) }], 0, true).unwrap().unwrap();
+         assert_eq!(matched.driver_priority, 0);
+     }
+ 

@@ -1,0 +1,207 @@
+diff --git a/src/server/service.rs b/src/server/service.rs
+index e002b84..847a2ca 100644
+--- a/src/server/service.rs
++++ b/src/server/service.rs
+@@ -2,7 +2,7 @@ use crate::server::config::ServerConfig;
+ use crate::server::connection::Connection;
+ use crate::server::subscriber::Subscriber;
+ use crate::target::models::Device;
+-use crate::utils::p4runtime::get_forwarding_pipeline_config_request::as_response_type;
++use p4runtime::p4::config::v1::P4Info;
+ use p4runtime::p4::v1::CapabilitiesRequest;
+ use p4runtime::p4::v1::CapabilitiesResponse;
+ use p4runtime::p4::v1::Entity;
+@@ -44,6 +44,18 @@ pub struct P4RuntimeService {
+     devices: Arc<HashMap<u64, Device>>,
+ }
+ 
++fn fixed_pipeline_config(response_type: ResponseType, p4info: P4Info) -> ForwardingPipelineConfig {
++    let p4info = match response_type {
++        ResponseType::All | ResponseType::P4infoAndCookie => Some(p4info),
++        ResponseType::CookieOnly | ResponseType::DeviceConfigAndCookie => None,
++    };
++    ForwardingPipelineConfig {
++        p4info,
++        p4_device_config: Vec::new(),
++        cookie: None,
++    }
++}
++
+ impl P4RuntimeService {
+     pub fn new(config: ServerConfig, devices: HashMap<u64, Device>) -> Self {
+         Self {
+@@ -155,55 +167,27 @@ impl P4Runtime for P4RuntimeService {
+         Ok(Response::new(Box::pin(stream)))
+     }
+ 
+-    async fn set_forwarding_pipeline_config(&self, _request: Request<SetForwardingPipelineConfigRequest>) -> Result<Response<SetForwardingPipelineConfigResponse>, Status> {
+-        let response = SetForwardingPipelineConfigResponse {};
+-        Ok(Response::new(response))
++    async fn set_forwarding_pipeline_config(
++        &self,
++        _request: Request<SetForwardingPipelineConfigRequest>,
++    ) -> Result<Response<SetForwardingPipelineConfigResponse>, Status> {
++        Err(Status::unimplemented("The forwarding pipeline is fixed at server startup"))
+     }
+ 
+     async fn get_forwarding_pipeline_config(&self, request: Request<GetForwardingPipelineConfigRequest>) -> Result<Response<GetForwardingPipelineConfigResponse>, Status> {
+         let req = request.into_inner();
+         let device_id = req.device_id;
+-        let response_type: ResponseType = as_response_type(req.response_type).unwrap();
+-        let device = self.devices.get(&device_id).ok_or_else(|| Status::not_found(format!("Device {} not found", device_id)))?;
++        let response_type = ResponseType::try_from(req.response_type)
++            .map_err(|_| Status::invalid_argument("Invalid response type"))?;
++        let device = self
++            .devices
++            .get(&device_id)
++            .ok_or_else(|| Status::not_found(format!("Device {} not found", device_id)))?;
+ 
+-        match response_type {
+-            ResponseType::All => {
+-                let config = ForwardingPipelineConfig {
+-                    p4info: Some(device.as_p4info()),
+-                    p4_device_config: Vec::new(),
+-                    cookie: None,
+-                };
+-                let response = GetForwardingPipelineConfigResponse { config: Some(config) };
+-                return Ok(Response::new(response));
+-            }
+-            ResponseType::CookieOnly => {
+-                let config = ForwardingPipelineConfig {
+-                    p4info: None,
+-                    p4_device_config: Vec::new(),
+-                    cookie: None,
+-                };
+-                let response = GetForwardingPipelineConfigResponse { config: Some(config) };
+-                return Ok(Response::new(response));
+-            }
+-            ResponseType::P4infoAndCookie => {
+-                let config = ForwardingPipelineConfig {
+-                    p4info: Some(device.as_p4info()),
+-                    p4_device_config: Vec::new(),
+-                    cookie: None,
+-                };
+-                let response = GetForwardingPipelineConfigResponse { config: Some(config) };
+-                return Ok(Response::new(response));
+-            }
+-            ResponseType::DeviceConfigAndCookie => {
+-                let config = ForwardingPipelineConfig {
+-                    p4info: None,
+-                    p4_device_config: Vec::new(),
+-                    cookie: None,
+-                };
+-                let response = GetForwardingPipelineConfigResponse { config: Some(config) };
+-                return Ok(Response::new(response));
+-            }
+-        }
++        let config = fixed_pipeline_config(response_type, device.as_p4info());
++        Ok(Response::new(GetForwardingPipelineConfigResponse {
++            config: Some(config),
++        }))
+     }
+ 
+     async fn stream_channel(&self, request: Request<Streaming<StreamMessageRequest>>) -> Result<Response<Self::StreamChannelStream>, Status> {
+@@ -274,3 +258,103 @@ impl P4Runtime for P4RuntimeService {
+         Ok(Response::new(response))
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use p4runtime::p4::config::v1::{P4Info, PkgInfo};
++    use tonic::Code;
++
++    fn empty_service() -> P4RuntimeService {
++        P4RuntimeService::new(
++            ServerConfig {
++                address: "127.0.0.1".to_string(),
++                port: 50051,
++            },
++            HashMap::new(),
++        )
++    }
++
++    fn fixed_p4info() -> P4Info {
++        P4Info {
++            pkg_info: Some(PkgInfo {
++                name: "fixed-pipeline".to_string(),
++                version: "test".to_string(),
++                ..Default::default()
++            }),
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn get_pipeline_preserves_loaded_p4info() {
++        let path = std::env::var("VNP4_P4INFO_JSON").expect("VNP4_P4INFO_JSON");
++        let p4info = crate::target::p4info::load_json(path).expect("load P4Info");
++        let config = fixed_pipeline_config(ResponseType::All, p4info.clone());
++        assert_eq!(config.p4info, Some(p4info));
++    }
++
++    #[tokio::test]
++    async fn set_pipeline_is_unimplemented_for_every_action_and_unknown_value() {
++        let service = empty_service();
++        for action in [0, 1, 2, 3, 4, 5, i32::MAX] {
++            let request = SetForwardingPipelineConfigRequest {
++                action,
++                ..Default::default()
++            };
++            let status = service
++                .set_forwarding_pipeline_config(Request::new(request))
++                .await
++                .unwrap_err();
++            assert_eq!(status.code(), Code::Unimplemented);
++        }
++    }
++
++    #[test]
++    fn get_pipeline_response_types_return_only_available_fields() {
++        let p4info = fixed_p4info();
++        for response_type in [ResponseType::All, ResponseType::P4infoAndCookie] {
++            let config = fixed_pipeline_config(response_type, p4info.clone());
++            assert_eq!(config.p4info, Some(p4info.clone()));
++            assert!(config.p4_device_config.is_empty());
++            assert!(config.cookie.is_none());
++        }
++        for response_type in [
++            ResponseType::CookieOnly,
++            ResponseType::DeviceConfigAndCookie,
++        ] {
++            let config = fixed_pipeline_config(response_type, p4info.clone());
++            assert!(config.p4info.is_none());
++            assert!(config.p4_device_config.is_empty());
++            assert!(config.cookie.is_none());
++        }
++    }
++
++    #[tokio::test]
++    async fn get_pipeline_rejects_unknown_response_type_without_panicking() {
++        let service = empty_service();
++        let request = GetForwardingPipelineConfigRequest {
++            device_id: 1,
++            response_type: i32::MAX,
++        };
++        let status = service
++            .get_forwarding_pipeline_config(Request::new(request))
++            .await
++            .unwrap_err();
++        assert_eq!(status.code(), Code::InvalidArgument);
++    }
++
++    #[tokio::test]
++    async fn get_pipeline_rejects_unknown_device() {
++        let service = empty_service();
++        let request = GetForwardingPipelineConfigRequest {
++            device_id: 99,
++            response_type: ResponseType::All as i32,
++        };
++        let status = service
++            .get_forwarding_pipeline_config(Request::new(request))
++            .await
++            .unwrap_err();
++        assert_eq!(status.code(), Code::NotFound);
++    }
++}

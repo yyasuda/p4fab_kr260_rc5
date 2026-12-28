@@ -1,0 +1,169 @@
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+index ab90883..11ffaa5 100644
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -163,16 +163,27 @@ impl Table {
+         const TABLE_MODE_TCAM: u32 = 2;
+         const CAM_PRIORITY_SIZE_DEFAULT: u8 = 0xFF;
+         let cam = &self.schema.config.cam_config;
+-        let width = if cam.priority_size_bits != CAM_PRIORITY_SIZE_DEFAULT {
+-            cam.priority_size_bits as u32
+-        } else {
+-            match self.schema.config.mode {
+-                TABLE_MODE_TCAM => Self::clog2(cam.num_entries.max(1)),
+-                TABLE_MODE_STCAM => Self::clog2(u32::from(cam.num_masks).max(1)),
+-                other => return Err(TableError::Unimplemented(format!(
+-                    "VNP4 driver documentation defines a default CAM priority field width only for TCAM (by NumEntries) and STCAM (by NumMasks); table mode {} with a priority-bearing match field is not supported", other
+-                ))),
++        // CamConfig.PrioritySizeBits's own doc comment (cam_top.h) says it
++        // "applies to TCAM only", and the XIL_VITIS_NET_P4_CAM_PRIORITY_SIZE_DEFAULT
++        // sentinel's doc likewise says it "Configures the TCAM to automatically
++        // compute the size of the priority field" -- neither mentions STCAM. So an
++        // explicit (non-default) PrioritySizeBits value is only meaningful for
++        // TCAM: honor it there, but for STCAM it must be ignored (width is always
++        // clog2(NumMasks)), and for any other mode the field does not apply at
++        // all, so an explicit value must not bypass the mode check below the way
++        // the 08-5o-2a version of this function did.
++        let width = match self.schema.config.mode {
++            TABLE_MODE_TCAM => {
++                if cam.priority_size_bits != CAM_PRIORITY_SIZE_DEFAULT {
++                    cam.priority_size_bits as u32
++                } else {
++                    Self::clog2(cam.num_entries.max(1))
++                }
+             }
++            TABLE_MODE_STCAM => Self::clog2(u32::from(cam.num_masks).max(1)),
++            other => return Err(TableError::Unimplemented(format!(
++                "VNP4 driver documentation defines a default CAM priority field width only for TCAM (by NumEntries) and STCAM (by NumMasks); table mode {} with a priority-bearing match field is not supported", other
++            ))),
+         };
+         if width > 32 {
+             return Err(TableError::Unimplemented(format!("CAM priority field width {} bits exceeds the 32-bit driver priority parameter", width)));
+@@ -190,7 +201,20 @@ impl Table {
+             // highest P4Runtime priority -> driver priority 0 (unconditional winner),
+             // lowest P4Runtime priority (1) -> the highest driver priority value.
+             let max_driver_priority: u32 = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
+-            let max_p4runtime_priority = i64::from(max_driver_priority) + 1;
++            // p4runtime.proto encodes TableEntry.priority as a signed int32, so no
++            // client can ever send a value above i32::MAX (2^31-1) regardless of the
++            // CAM field width. For width <= 30 this has no effect (2^width always
++            // fits in an i32). For width 31 (2^31) or 32 (2^32) the width-derived
++            // upper bound exceeds i32::MAX; clamp the validated/advertised bound to
++            // i32::MAX so the error message states a range a client could actually
++            // send. This does not change acceptance behavior (an i32 argument can
++            // never carry the unclamped value anyway), but it does mean the driver's
++            // priority-0 "unconditional winner" slot is unreachable from P4Runtime at
++            // width 31/32 -- reaching it would require sending priority 2^31 or 2^32,
++            // which i32 cannot represent. This is a known limitation of pairing a
++            // 32-bit-wide CAM priority field with P4Runtime's 32-bit signed priority
++            // encoding, not a bug in this conversion.
++            let max_p4runtime_priority = (i64::from(max_driver_priority) + 1).min(i64::from(i32::MAX));
+             if priority <= 0 || i64::from(priority) > max_p4runtime_priority {
+                 return Err(TableError::InvalidArgument(format!(
+                     "priority must be in [1, {}] for this table (VNP4 CAM priority field is {} bits wide)", max_p4runtime_priority, width
+@@ -743,20 +767,73 @@ mod tests {
+         assert!(matches!(table.validate_priority(5), Err(TableError::InvalidArgument(_))));
+     }
+ 
++    #[test]
++    fn stcam_priority_width_ignores_explicit_priority_size_bits_override() {
++        // 08-5o-2b: CamConfig.PrioritySizeBits's doc comment (cam_top.h) says it
++        // "applies to TCAM only"; the 08-5o-2a version of priority_width_bits()
++        // did not check table mode before honoring an explicit (non-default)
++        // PrioritySizeBits value, so an STCAM table with a stray explicit value
++        // would have incorrectly used it instead of clog2(NumMasks). It must be
++        // ignored for STCAM.
++        let (mut table, _) = ternary_table_sized(4096);
++        table.schema.config.mode = 1; // STCAM
++        table.schema.config.cam_config.num_masks = 4;
++        table.schema.config.cam_config.priority_size_bits = 7; // must be ignored, not used as width
++        assert_eq!(table.priority_width_bits().unwrap(), 2);
++        assert_eq!(table.validate_priority(1).unwrap(), 3);
++        assert_eq!(table.validate_priority(4).unwrap(), 0);
++        assert!(matches!(table.validate_priority(5), Err(TableError::InvalidArgument(_))));
++    }
++
+     #[test]
+     fn priority_bearing_modes_without_a_documented_default_width_are_rejected() {
+         // BCAM(0), DCAM(3), TinyBCAM(4) and TinyTCAM(5) have no VNP4-documented
+         // default priority width rule (TinyTCAM's "priority" is a literal
+         // entry-slot index, not a priority-ordering value at all). A table on one
+         // of these modes that still declares a priority-bearing match field must
+-        // fail explicitly rather than silently reuse the TCAM/STCAM formula.
++        // fail explicitly rather than silently reuse the TCAM/STCAM formula, both
++        // when PrioritySizeBits is left at the default sentinel and when it is
++        // explicitly set (08-5o-2a's version of this function incorrectly let an
++        // explicit value bypass the mode check entirely).
+         for mode in [0u32, 3, 4, 5] {
+             let (mut table, _) = ternary_table_sized(64);
+             table.schema.config.mode = mode;
+-            assert!(matches!(table.validate_priority(1), Err(TableError::Unimplemented(_))), "mode {mode} should be rejected");
++            assert!(matches!(table.validate_priority(1), Err(TableError::Unimplemented(_))), "mode {mode} (default sentinel) should be rejected");
++
++            let (mut table, _) = ternary_table_sized(64);
++            table.schema.config.mode = mode;
++            table.schema.config.cam_config.priority_size_bits = 6;
++            assert!(matches!(table.validate_priority(1), Err(TableError::Unimplemented(_))), "mode {mode} (explicit PrioritySizeBits) should be rejected");
+         }
+     }
+ 
++    #[test]
++    fn priority_width_31_and_32_bits_clamp_p4runtime_range_to_i32_max() {
++        // 08-5o-2b: p4runtime.proto's TableEntry.priority is a signed int32, so
++        // the documented/validated upper bound must never exceed i32::MAX even
++        // though a 31- or 32-bit CAM priority field would otherwise derive a
++        // larger value (2^31 or 2^32). i32::MAX itself must still be accepted;
++        // since i32::MAX is one short of both 2^31 and 2^32, the driver's
++        // priority-0 "unconditional winner" slot is never reachable from
++        // P4Runtime at either width (confirmed by the non-zero results below),
++        // which is the documented limitation, not a bug in this conversion.
++        let (mut table, _) = ternary_table_sized(64);
++        table.schema.config.cam_config.priority_size_bits = 31;
++        assert_eq!(table.priority_width_bits().unwrap(), 31);
++        assert_eq!(table.validate_priority(1).unwrap(), (1u32 << 31) - 1);
++        assert_eq!(table.validate_priority(i32::MAX).unwrap(), 1);
++        assert!(matches!(table.validate_priority(0), Err(TableError::InvalidArgument(_))));
++        assert!(matches!(table.validate_priority(-1), Err(TableError::InvalidArgument(_))));
++
++        let (mut table, _) = ternary_table_sized(64);
++        table.schema.config.cam_config.priority_size_bits = 32;
++        assert_eq!(table.priority_width_bits().unwrap(), 32);
++        assert_eq!(table.validate_priority(1).unwrap(), u32::MAX);
++        assert_eq!(table.validate_priority(i32::MAX).unwrap(), 2147483649);
++        assert!(matches!(table.validate_priority(0), Err(TableError::InvalidArgument(_))));
++        assert!(matches!(table.validate_priority(-1), Err(TableError::InvalidArgument(_))));
++    }
++
+     #[test]
+     fn lpm_generates_care_mask_and_canonical_key() {
+         let (table, _) = masked_table(crate::target::program::MatchType::Lpm, "48p");
+diff --git a/src/target/p4info.rs b/src/target/p4info.rs
+index 23814ca..e980966 100644
+--- a/src/target/p4info.rs
++++ b/src/target/p4info.rs
+@@ -565,12 +565,23 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn globally_scoped_action_aligns_by_bare_name_when_fixtures_are_present() {
++    fn globally_scoped_action_aligns_by_bare_name() {
+         // 08-5o-2aで発見: core.p4のNoActionのようにcontrol block外で宣言された
+         // actionは、P4InfoのPreamble.nameがbare name（例: "NoAction"）のまま
+         // prefixされない。本fixtureは実機でbuildしたternary_probe.p4 v1
+         // (NoAction版、08-5o-2a)のP4Info/TargetConfigである。
+-        let (Ok(p4_path), Ok(target_path)) = (env::var("VNP4_GLOBAL_ACTION_P4INFO_JSON"), env::var("VNP4_GLOBAL_ACTION_TARGET_CONFIG_JSON")) else { return; };
++        //
++        // 08-5o-2b: this test previously used a `let...else { return }` fixture
++        // gate that silently reported success when the env vars were unset, so
++        // the standard regression script never actually exercised it (it was
++        // never wired to set VNP4_GLOBAL_ACTION_*). The fixture files are now
++        // committed alongside the standard regression fixture set (see
++        // fixtures/global-action/ under the standard regression ARTIFACT_ROOT,
++        // and run_server_qemu_regression.sh's VNP4_GLOBAL_ACTION_* exports), so
++        // this is now a mandatory assertion: a missing fixture is a hard test
++        // failure, not a silent pass.
++        let p4_path = env::var("VNP4_GLOBAL_ACTION_P4INFO_JSON").expect("VNP4_GLOBAL_ACTION_P4INFO_JSON must be set (see run_server_qemu_regression.sh)");
++        let target_path = env::var("VNP4_GLOBAL_ACTION_TARGET_CONFIG_JSON").expect("VNP4_GLOBAL_ACTION_TARGET_CONFIG_JSON must be set (see run_server_qemu_regression.sh)");
+         let p4 = load_json(p4_path).unwrap();
+         let noaction = p4.actions.iter().find(|a| a.preamble.as_ref().unwrap().name == "NoAction").expect("fixture must declare bare-named NoAction");
+         assert!(!noaction.preamble.as_ref().unwrap().name.contains('.'));

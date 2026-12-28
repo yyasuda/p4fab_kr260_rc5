@@ -1,0 +1,15 @@
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+index c530d32..58045a4 100644
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -339,7 +339,9 @@ impl Table {
+             supplied.insert(field_match.field_id, (key, mask));
+         }
+         let mut ordered_fields: Vec<_> = self.schema.match_field_list.values().collect();
+-        ordered_fields.sort_by_key(|field| std::cmp::Reverse(field.driver_index));
++        // VNP4 table keys are packed in the P4 match-field declaration order.
++        // driver_index is the declaration-order index in the aligned schema.
++        ordered_fields.sort_by_key(|field| field.driver_index);
+         let mut values = Vec::new(); let mut masks = Vec::new();
+         for field in &ordered_fields {
+             let width = u32::try_from(field.bitwidth).unwrap();

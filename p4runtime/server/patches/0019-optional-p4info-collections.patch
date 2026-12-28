@@ -1,0 +1,63 @@
+diff --git a/src/target/p4info.rs b/src/target/p4info.rs
+--- a/src/target/p4info.rs
++++ b/src/target/p4info.rs
+@@ -28,7 +28,9 @@
+ struct JsonP4Info {
+     #[serde(rename = "pkgInfo")]
+     pkg_info: Option<JsonPkgInfo>,
++    #[serde(default)]
+     tables: Vec<JsonTable>,
++    #[serde(default)]
+     actions: Vec<JsonAction>,
+     #[serde(default)]
+     registers: Option<Vec<JsonRegister>>,
+@@ -472,4 +474,47 @@
+     }
+ 
+     #[test]
++    fn omitted_tables_and_actions_are_empty_collections() {
++        let json = r#"{
++            "pkgInfo": {"arch": "xsa"},
++            "counters": [{
++                "preamble": {"id": 1, "name": "packet_counter", "alias": "packet_counter"},
++                "spec": {"unit": "PACKETS"}, "size": "4"
++            }],
++            "typeInfo": {}
++        }"#;
++        let parsed: JsonP4Info = serde_json::from_str(json).unwrap();
++        assert!(parsed.tables.is_empty());
++        assert!(parsed.actions.is_empty());
++        assert_eq!(parsed.counters.unwrap().len(), 1);
++        assert!(load_json_from_value(json).is_ok());
++    }
++
++    #[test]
++    fn invalid_p4info_unknown_field_is_still_rejected() {
++        let json = r#"{"pkgInfo": {"arch": "xsa"}, "typeInfo": {}, "unexpected": []}"#;
++        assert!(serde_json::from_str::<JsonP4Info>(json).is_err());
++    }
++
++    #[test]
++    fn raw_counter_only_p4info_aligns_when_fixtures_are_present() {
++        let (Ok(p4_path), Ok(target_path)) = (env::var("VNP4_COUNTER_ONLY_P4INFO_JSON"), env::var("VNP4_COUNTER_ONLY_TARGET_CONFIG_JSON")) else { return; };
++        let p4 = load_json(p4_path).unwrap();
++        assert!(p4.tables.is_empty());
++        assert!(p4.actions.is_empty());
++        let mut target = TargetConfigSchema::load_json(target_path).unwrap();
++        align_target_config(&mut target, &p4).unwrap();
++        assert!(target.table_list.is_empty());
++        assert_eq!(target.counter_list.len(), p4.counters.len());
++    }
++
++    fn load_json_from_value(json: &str) -> Result<P4Info, P4InfoError> {
++        let path = std::env::temp_dir().join(format!("p4fab-p4info-test-{}-{}.json", std::process::id(), line!()));
++        std::fs::write(&path, json).unwrap();
++        let result = super::load_json(&path);
++        let _ = std::fs::remove_file(path);
++        result
++    }
++
++    #[test]
+     fn driver_action_order_is_preserved_after_p4info_alignment() {
+         let (p4, mut target) = actual();
+         align_target_config(&mut target, &p4).unwrap();

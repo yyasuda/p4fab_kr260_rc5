@@ -1,0 +1,2 @@
+# Direct release dependency. Upstream source identity is documented in UPSTREAM.md.
+p4runtime-shell==0.0.6

@@ -1,0 +1,12 @@
+server:
+  address: "@SERVER_ADDRESS@"
+  port: 50051
+devices:
+  - id: 1
+    mmio:
+      path: /dev/mem
+      size: 8192
+      offset: 0xA0000000
+    cpuPort: eth2
+    targetConfig: "@TARGET_CONFIG@"
+    p4Info: "@P4INFO@"

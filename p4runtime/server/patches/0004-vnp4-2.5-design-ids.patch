@@ -1,0 +1,73 @@
+diff --git a/src/target/program/program.rs b/src/target/program/program.rs
+index 1e62324..2071c4a 100644
+--- a/src/target/program/program.rs
++++ b/src/target/program/program.rs
+@@ -38,9 +38,68 @@ pub struct Program {
+     pub force_arith: Value,
+     pub extern_instances: Value,
+     pub field_aliases: Value,
++    #[serde(rename = "p4DesignIDs")]
+     pub p4_design_id: Value,
+ }
+ 
++#[cfg(test)]
++mod tests {
++    use super::Program;
++    use serde_json::json;
++
++    fn minimal_vnp4_2_5_program() -> serde_json::Value {
++        json!({
++            "program": "test.p4",
++            "__meta__": {},
++            "header_types": [],
++            "headers": [],
++            "header_stacks": [],
++            "header_union_types": [],
++            "header_unions": [],
++            "header_union_stacks": [],
++            "field_lists": [],
++            "errors": [],
++            "enums": [],
++            "parsers": [],
++            "parse_vsets": [],
++            "deparsers": [],
++            "meter_arrays": [],
++            "counter_arrays": [],
++            "register_arrays": [],
++            "calculations": [],
++            "learn_lists": [],
++            "actions": [],
++            "pipelines": [],
++            "checksums": [],
++            "internet_checksums": [],
++            "force_arith": [],
++            "extern_instances": [],
++            "field_aliases": [],
++            "p4DesignIDs": []
++        })
++    }
++
++    #[test]
++    fn deserializes_and_serializes_vnp4_2_5_design_ids() {
++        let program: Program = serde_json::from_value(minimal_vnp4_2_5_program()).unwrap();
++        assert_eq!(program.p4_design_id, json!([]));
++
++        let serialized = serde_json::to_value(program).unwrap();
++        assert_eq!(serialized["p4DesignIDs"], json!([]));
++        assert!(serialized.get("p4_design_id").is_none());
++    }
++
++    #[test]
++    fn loads_measured_vnp4_2_5_program_when_requested() {
++        let Ok(path) = std::env::var("VNP4_PROGRAM_JSON") else {
++            return;
++        };
++        let program = Program::load_json(path).unwrap();
++        assert_eq!(program.p4_design_id, json!([]));
++        assert!(program.get_pipeline("main_control".to_string()).is_some());
++    }
++}
++
+ impl Program {
+     pub fn load_json<P: AsRef<Path>>(path: P) -> Result<Self, JsonError> {
+         let path = path.as_ref();

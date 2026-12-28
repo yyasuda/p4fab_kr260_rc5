@@ -1,0 +1,177 @@
+From: P4Fab KR260 porting
+Subject: [PATCH 6/6] Preserve VNP4 action order and normalize action parameters
+
+diff -ruN a/src/target/models/error.rs b/src/target/models/error.rs
+--- a/src/target/models/error.rs	2026-10-27 20:49:22.911986728 +0900
++++ b/src/target/models/error.rs	2026-10-27 20:48:44.284579904 +0900
+@@ -14,6 +14,9 @@
+ 
+     #[error("Not found key")]
+     NotFoundKey,
++
++    #[error("Invalid action parameter: {0}")]
++    InvalidActionParameter(String),
+ }
+ 
+ #[derive(Debug, Error)]
+diff -ruN a/src/target/models/table.rs b/src/target/models/table.rs
+--- a/src/target/models/table.rs	2026-10-27 20:49:22.911986728 +0900
++++ b/src/target/models/table.rs	2026-10-27 20:48:52.302664056 +0900
+@@ -14,6 +14,25 @@
+ use std::os::raw::c_char;
+ use std::ptr::null_mut;
+ 
++fn normalize_action_param(value: &[u8], bitwidth: u32) -> Result<Vec<u8>, TableError> {
++    if bitwidth == 0 {
++        return Err(TableError::InvalidActionParameter("bitwidth must be non-zero".into()));
++    }
++    let required_bytes = bitwidth.div_ceil(8) as usize;
++    if value.is_empty() || value.len() > required_bytes {
++        return Err(TableError::InvalidActionParameter(format!(
++            "value length {} does not fit {} bits", value.len(), bitwidth
++        )));
++    }
++    let unused_bits = required_bytes as u32 * 8 - bitwidth;
++    if value.len() == required_bytes && unused_bits != 0 && value[0] >> (8 - unused_bits) != 0 {
++        return Err(TableError::InvalidActionParameter(format!("value exceeds {} bits", bitwidth)));
++    }
++    let mut normalized = vec![0; required_bytes];
++    normalized[required_bytes - value.len()..].copy_from_slice(value);
++    Ok(normalized)
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Table {
+     pub schema: TargetTableConfigSchema,
+@@ -84,6 +103,9 @@
+             return Err(TableError::NotSupported);
+         }
+ 
++        let param_schema = &action_schema.param_list[&param.param_id];
++        let action_param = normalize_action_param(&param.value, param_schema.value)?;
++
+         let mut action_id: u32 = 0;
+ 
+         let code = unsafe { XilVitisNetP4TableGetActionId(self.table_context_ptr.unwrap(), action_schema.name_string.as_ptr() as *mut c_char, &mut action_id as *mut u32) };
+@@ -99,7 +121,7 @@
+                 null_mut(),
+                 0,
+                 action_id,
+-                param.value.as_ptr() as *mut u8,
++                action_param.as_ptr() as *mut u8,
+             )
+         };
+ 
+@@ -144,3 +166,32 @@
+ 
+ unsafe impl Send for Table {}
+ unsafe impl Sync for Table {}
++
++#[cfg(test)]
++mod tests {
++    use super::normalize_action_param;
++
++    #[test]
++    fn normalizes_nine_bit_values_to_big_endian_driver_width() {
++        assert_eq!(normalize_action_param(&[0x01], 9).unwrap(), vec![0x00, 0x01]);
++        assert_eq!(normalize_action_param(&[0x00, 0x01], 9).unwrap(), vec![0x00, 0x01]);
++        assert_eq!(normalize_action_param(&[0x01, 0xff], 9).unwrap(), vec![0x01, 0xff]);
++    }
++
++    #[test]
++    fn rejects_values_outside_parameter_width() {
++        assert!(normalize_action_param(&[0x02, 0x00], 9).is_err());
++        assert!(normalize_action_param(&[0x00, 0x00, 0x01], 9).is_err());
++        assert!(normalize_action_param(&[], 9).is_err());
++        assert!(normalize_action_param(&[0x00], 0).is_err());
++    }
++
++    #[test]
++    fn expected_response_values_follow_vnp4_layout() {
++        let response = |port: u16, action_id: u16| (port << 1) | action_id;
++        assert_eq!(response(0, 0), 0x000);
++        assert_eq!(response(1, 0), 0x002);
++        assert_eq!(response(2, 0), 0x004);
++        assert_eq!(response(0, 1), 0x001);
++    }
++}
+diff -ruN a/src/target/p4info.rs b/src/target/p4info.rs
+--- a/src/target/p4info.rs	2026-10-27 20:49:22.911986728 +0900
++++ b/src/target/p4info.rs	2026-10-27 20:48:44.169578698 +0900
+@@ -133,6 +133,7 @@
+         let mut new_default = None;
+         let mut action_list = HashMap::new();
+         for (old_id, mut action) in std::mem::take(&mut table.config.action_list) {
++            action.driver_index = old_id;
+             let short = action.name_string.to_str().map_err(|_| P4InfoError::Invalid("non-UTF8 action name".into()))?;
+             let full = format!("{}.{}", prefix, short);
+             let matches: Vec<&Action> = actions.values().copied().filter(|a| a.preamble.as_ref().map(|p| p.name.as_str()) == Some(full.as_str()) && refs.contains(&a.preamble.as_ref().unwrap().id)).collect();
+@@ -187,11 +188,26 @@
+         assert!(table.config.action_list.contains_key(&19714404));
+         assert!(table.config.action_list.contains_key(&26942823));
+         assert!(table.config.action_list[&19714404].param_list.contains_key(&1));
++        assert_eq!(table.config.action_list[&19714404].driver_index, 0);
++        assert_eq!(table.config.action_list[&26942823].driver_index, 1);
+         assert!(!target.table_list.contains_key(&1));
+         assert!(!table.config.action_list.contains_key(&0));
+     }
+ 
+     #[test]
++    fn driver_action_order_is_preserved_after_p4info_alignment() {
++        let (p4, mut target) = actual();
++        align_target_config(&mut target, &p4).unwrap();
++        let table = target.table_list.0.values_mut().next().unwrap();
++        let config = table.config.to_driver_config();
++        let actions = unsafe { std::slice::from_raw_parts(config.ActionListPtr, config.ActionListSize as usize) };
++        let names: Vec<&str> = actions.iter().map(|action| unsafe {
++            std::ffi::CStr::from_ptr((**action).NameStringPtr).to_str().unwrap()
++        }).collect();
++        assert_eq!(names, vec!["set_egress_port", "drop_packet"]);
++    }
++
++    #[test]
+     fn unknown_and_ambiguous_schema_are_rejected() {
+         let (mut p4, mut target) = actual();
+         p4.tables[0].preamble.as_mut().unwrap().name.push_str(".unknown");
+diff -ruN a/src/target/schema/action.rs b/src/target/schema/action.rs
+--- a/src/target/schema/action.rs	2026-10-27 20:49:22.893986538 +0900
++++ b/src/target/schema/action.rs	2026-10-27 20:58:23.296944926 +0900
+@@ -24,6 +24,9 @@
+     pub param_list: HashMap<u32, AttributeSchema>,
+ 
+     #[serde(skip)]
++    pub driver_index: u32,
++
++    #[serde(skip)]
+     param_list_raw: Option<Vec<XilVitisNetP4Attribute>>,
+ }
+ 
+@@ -31,11 +34,13 @@
+     pub fn from_driver_config(action: XilVitisNetP4Action, global_actions: &GlobalActionsSchema) -> Self {
+         let name = ActionSchema::get_name(action);
+         let global_action = global_actions.get(name.to_string_lossy().to_string()).unwrap();
++        let driver_index = global_action.id;
+         Self {
+             id: global_action.id,
+             name_string: name,
+             param_list_size: action.ParamListSize,
+             param_list: ActionSchema::get_param_list(action, global_action),
++            driver_index,
+             param_list_raw: None,
+         }
+     }
+diff -ruN a/src/target/schema/table_config.rs b/src/target/schema/table_config.rs
+--- a/src/target/schema/table_config.rs	2026-10-27 20:49:22.902986633 +0900
++++ b/src/target/schema/table_config.rs	2026-10-27 20:48:44.057577524 +0900
+@@ -64,7 +64,9 @@
+ 
+     pub fn to_driver_config(&mut self) -> XilVitisNetP4TableConfig {
+         if self.action_list_raw.is_none() {
+-            self.action_list_raw = Some(self.action_list.values_mut().map(|action| action.to_driver_config()).collect());
++            let mut ordered_actions: Vec<&mut ActionSchema> = self.action_list.values_mut().collect();
++            ordered_actions.sort_by_key(|action| action.driver_index);
++            self.action_list_raw = Some(ordered_actions.into_iter().map(|action| action.to_driver_config()).collect());
+         }
+ 
+         if self.action_ptr_list.is_none() {
+

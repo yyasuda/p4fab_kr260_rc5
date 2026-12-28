@@ -1,0 +1,290 @@
+diff --git a/src/server/service.rs b/src/server/service.rs
+index 066e97d..90bb807 100644
+--- a/src/server/service.rs
++++ b/src/server/service.rs
+@@ -53,7 +53,6 @@ use tonic::Streaming;
+ use tonic::transport::Server;
+ use tracing::error;
+ use tracing::info;
+-use tracing::warn;
+ 
+ #[derive(Debug)]
+ pub struct P4RuntimeService {
+@@ -170,8 +169,16 @@ async fn read_entity_batch(
+                 if filter.counter_id == 0 { return Err(Status::unimplemented("wildcard CounterEntry Read is not supported")); }
+                 let lock = counters.get(&filter.counter_id).ok_or_else(|| Status::not_found(format!("Counter {} not found", filter.counter_id)))?;
+                 let mut counter = lock.lock().await;
+-                let entry = counter.read(filter).map_err(counter_error_status)?;
+-                responses.push(Entity { entity: Some(p4runtime::p4::v1::entity::Entity::CounterEntry(entry)) });
++                if filter.index.is_none() {
++                    if filter.data.is_some() { return Err(Status::invalid_argument("CounterEntry Read filter must not include data")); }
++                    for index in 0..counter.depth {
++                        let entry = counter.read_index(index).map_err(counter_error_status)?;
++                        responses.push(Entity { entity: Some(p4runtime::p4::v1::entity::Entity::CounterEntry(entry)) });
++                    }
++                } else {
++                    let entry = counter.read(filter).map_err(counter_error_status)?;
++                    responses.push(Entity { entity: Some(p4runtime::p4::v1::entity::Entity::CounterEntry(entry)) });
++                }
+             }
+             Some(p4runtime::p4::v1::entity::Entity::DirectCounterEntry(_)) => return Err(Status::unimplemented("DirectCounterEntry is not supported by VNP4")),
+             None => return Err(Status::invalid_argument("Read entity must be set")),
+@@ -181,6 +188,49 @@ async fn read_entity_batch(
+     Ok(responses)
+ }
+ 
++async fn send_read_entity(
++    tx: &mpsc::Sender<Result<ReadResponse, Status>>,
++    entity: Entity,
++) -> Result<(), ()> {
++    tx.send(Ok(ReadResponse { entities: vec![entity] })).await.map_err(|_| ())
++}
++
++async fn stream_read_entities(
++    tables: &HashMap<u32, tokio::sync::RwLock<crate::target::models::Table>>,
++    registers: &HashMap<u32, tokio::sync::Mutex<crate::target::models::Register>>,
++    counters: &HashMap<u32, tokio::sync::Mutex<crate::target::models::Counter>>,
++    entities: Vec<Entity>,
++    tx: &mpsc::Sender<Result<ReadResponse, Status>>,
++) -> Result<(), Status> {
++    for entity in entities {
++        match entity.entity {
++            Some(p4runtime::p4::v1::entity::Entity::CounterEntry(filter)) if filter.index.is_none() => {
++                if filter.counter_id == 0 { return Err(Status::unimplemented("wildcard CounterEntry Read is not supported")); }
++                if filter.data.is_some() { return Err(Status::invalid_argument("CounterEntry Read filter must not include data")); }
++                let lock = counters.get(&filter.counter_id).ok_or_else(|| Status::not_found(format!("Counter {} not found", filter.counter_id)))?;
++                let mut counter = lock.lock().await;
++                for index in 0..counter.depth {
++                    let entry = counter.read_index(index).map_err(counter_error_status)?;
++                    let entity = Entity { entity: Some(p4runtime::p4::v1::entity::Entity::CounterEntry(entry)) };
++                    if send_read_entity(tx, entity).await.is_err() { return Ok(()); }
++                }
++            }
++            other => {
++                let response_entities = read_entity_batch(
++                    tables,
++                    registers,
++                    counters,
++                    vec![Entity { entity: other }],
++                ).await?;
++                for entity in response_entities {
++                    if send_read_entity(tx, entity).await.is_err() { return Ok(()); }
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
+ async fn apply_counter_update(
+     counters: &HashMap<u32, tokio::sync::Mutex<crate::target::models::Counter>>,
+     entry: p4runtime::p4::v1::CounterEntry,
+@@ -286,19 +336,12 @@ impl P4Runtime for P4RuntimeService {
+         let counters = Arc::clone(&device.counters);
+ 
+         tokio::spawn(async move {
+-            let response_entities = match read_entity_batch(tables.as_ref(), registers.as_ref(), counters.as_ref(), entities).await {
+-                Ok(response_entities) => response_entities,
++            match stream_read_entities(tables.as_ref(), registers.as_ref(), counters.as_ref(), entities, &tx).await {
++                Ok(()) => {}
+                 Err(status) => {
+                     let _ = tx.send(Err(status)).await;
+                     return;
+                 }
+-            };
+-            for resp_entity in response_entities {
+-                let read_response = ReadResponse { entities: vec![resp_entity] };
+-                if tx.send(Ok(read_response)).await.is_err() {
+-                    warn!("Client disconnected during read");
+-                    return;
+-                }
+             }
+ 
+             info!("Read request processing completed");
+@@ -661,4 +704,53 @@ mod tests {
+         .unwrap_err();
+         assert_eq!(status.code(), Code::NotFound);
+     }
++
++    #[tokio::test]
++    async fn counter_all_index_modify_and_streamed_read_preserve_index_order() {
++        use p4runtime::p4::v1::{CounterData, CounterEntry};
++        let mut counters = HashMap::new();
++        counters.insert(9, tokio::sync::Mutex::new(crate::target::models::Counter::for_test(9, 4, 2, 64)));
++        apply_counter_update(
++            &counters,
++            CounterEntry { counter_id: 9, index: None, data: Some(CounterData { packet_count: 12, byte_count: 345 }) },
++            p4runtime::p4::v1::update::Type::Modify,
++        ).await.unwrap();
++
++        let (tx, mut rx) = mpsc::channel::<Result<ReadResponse, Status>>(2);
++        let task = tokio::spawn(async move {
++            let mut responses = Vec::new();
++            while let Some(response) = rx.recv().await { responses.push(response.unwrap()); }
++            responses
++        });
++        stream_read_entities(
++            &HashMap::new(),
++            &HashMap::new(),
++            &counters,
++            vec![Entity { entity: Some(p4runtime::p4::v1::entity::Entity::CounterEntry(CounterEntry { counter_id: 9, index: None, data: None })) }],
++            &tx,
++        ).await.unwrap();
++        drop(tx);
++        let responses = task.await.unwrap();
++        assert_eq!(responses.len(), 4);
++        for (index, response) in responses.iter().enumerate() {
++            let Some(p4runtime::p4::v1::entity::Entity::CounterEntry(entry)) = response.entities[0].entity.as_ref() else { panic!("missing CounterEntry") };
++            assert_eq!(entry.index.as_ref().unwrap().index, index as i64);
++            assert_eq!(entry.data.as_ref().unwrap(), &CounterData { packet_count: 12, byte_count: 345 });
++        }
++
++        apply_counter_update(
++            &counters,
++            CounterEntry { counter_id: 9, index: Some(Index { index: 2 }), data: Some(CounterData { packet_count: 99, byte_count: 999 }) },
++            p4runtime::p4::v1::update::Type::Modify,
++        ).await.unwrap();
++        let responses = read_entity_batch(
++            &HashMap::new(),
++            &HashMap::new(),
++            &counters,
++            vec![Entity { entity: Some(p4runtime::p4::v1::entity::Entity::CounterEntry(CounterEntry { counter_id: 9, index: None, data: None })) }],
++        ).await.unwrap();
++        assert_eq!(responses.len(), 4);
++        let Some(p4runtime::p4::v1::entity::Entity::CounterEntry(entry)) = responses[2].entity.as_ref() else { panic!("missing CounterEntry") };
++        assert_eq!(entry.data.as_ref().unwrap(), &CounterData { packet_count: 99, byte_count: 999 });
++    }
+ }
+diff --git a/src/target/models/counter.rs b/src/target/models/counter.rs
+index f69f494..b9aa43d 100644
+--- a/src/target/models/counter.rs
++++ b/src/target/models/counter.rs
+@@ -56,15 +56,19 @@ impl Counter {
+         if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS || context.is_null() { return Err(driver_error(code)); }
+         Ok(Self { id, name, depth, mode, width, driver: Box::new(Vnp4CounterDriver { context }) })
+     }
+-    fn index(&self, index: Option<Index>) -> Result<u32, CounterError> {
+-        let index = index.ok_or_else(|| CounterError::InvalidArgument("single-index operation requires index".into()))?.index;
++    fn index(&self, index: Index) -> Result<u32, CounterError> {
++        let index = index.index;
+         if index < 0 || index as u32 >= self.depth { return Err(CounterError::InvalidIndex { index, depth: self.depth }); }
+         Ok(index as u32)
+     }
+     pub fn read(&mut self, request: CounterEntry) -> Result<CounterEntry, CounterError> {
+         if request.counter_id != self.id { return Err(CounterError::InvalidArgument("counter ID mismatch".into())); }
+         if request.data.is_some() { return Err(CounterError::InvalidArgument("Read filter must not include data".into())); }
+-        let index = self.index(request.index)?;
++        let index = self.index(request.index.ok_or_else(|| CounterError::InvalidArgument("single-index read requires index".into()))?)?;
++        self.read_index(index)
++    }
++    pub fn read_index(&mut self, index: u32) -> Result<CounterEntry, CounterError> {
++        if index >= self.depth { return Err(CounterError::InvalidIndex { index: index as i64, depth: self.depth }); }
+         let (mut packets, mut bytes) = (0, 0);
+         let code = match self.mode {
+             PACKETS => self.driver.read_simple(&mut packets, index),
+@@ -77,43 +81,63 @@ impl Counter {
+         let byte_count = i64::try_from(bytes).map_err(|_| CounterError::ValueOutOfRange { value: bytes, bits: 63 })?;
+         Ok(CounterEntry { counter_id: self.id, index: Some(Index { index: index as i64 }), data: Some(CounterData { byte_count, packet_count }) })
+     }
+-    pub fn modify(&mut self, request: CounterEntry) -> Result<(), CounterError> {
+-        if request.counter_id != self.id { return Err(CounterError::InvalidArgument("counter ID mismatch".into())); }
+-        let index = self.index(request.index)?;
+-        let data = request.data.ok_or_else(|| CounterError::InvalidArgument("CounterData is required".into()))?;
++    fn validate_data(&self, data: &CounterData) -> Result<(u64, u64), CounterError> {
+         if data.packet_count < 0 || data.byte_count < 0 { return Err(CounterError::InvalidArgument("counter values must be non-negative".into())); }
+         let packets = data.packet_count as u64;
+         let bytes = data.byte_count as u64;
+-        let code = match self.mode {
+-            PACKETS if bytes == 0 => { check_width(packets, self.width)?; self.driver.write_simple(packets, index) },
+-            BYTES if packets == 0 => { check_width(bytes, self.width)?; self.driver.write_simple(bytes, index) },
++        match self.mode {
++            PACKETS if bytes == 0 => check_width(packets, self.width)?,
++            BYTES if packets == 0 => check_width(bytes, self.width)?,
+             PACKETS_AND_BYTES => {
+                 if packets > COMBO_PACKET_MAX { return Err(CounterError::ValueOutOfRange { value: packets, bits: 29 }); }
+                 if bytes > COMBO_BYTE_MAX { return Err(CounterError::ValueOutOfRange { value: bytes, bits: 35 }); }
+-                self.driver.write_combo(packets, bytes, index)
+             }
+             PACKETS => return Err(CounterError::InvalidArgument("PACKETS counter requires byte_count=0".into())),
+             BYTES => return Err(CounterError::InvalidArgument("BYTES counter requires packet_count=0".into())),
+             _ => return Err(CounterError::InvalidArgument("unsupported counter mode".into())),
++        }
++        Ok((packets, bytes))
++    }
++    fn write_index(&mut self, index: u32, packets: u64, bytes: u64) -> Result<(), CounterError> {
++        let code = match self.mode {
++            PACKETS => self.driver.write_simple(packets, index),
++            BYTES => self.driver.write_simple(bytes, index),
++            PACKETS_AND_BYTES => self.driver.write_combo(packets, bytes, index),
++            _ => return Err(CounterError::InvalidArgument("unsupported counter mode".into())),
+         };
+         if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS { return Err(driver_error(code)); }
+         Ok(())
+     }
++    pub fn modify(&mut self, request: CounterEntry) -> Result<(), CounterError> {
++        if request.counter_id != self.id { return Err(CounterError::InvalidArgument("counter ID mismatch".into())); }
++        let data = request.data.ok_or_else(|| CounterError::InvalidArgument("CounterData is required".into()))?;
++        let (packets, bytes) = self.validate_data(&data)?;
++        if let Some(index) = request.index {
++            let index = self.index(index)?;
++            return self.write_index(index, packets, bytes);
++        }
++        for index in 0..self.depth {
++            self.write_index(index, packets, bytes)?;
++        }
++        Ok(())
++    }
+     #[cfg(test)]
+-    pub(crate) fn for_test(id: u32, depth: u32, mode: u32, width: u32) -> Self { Self { id, name: "test_counter".into(), depth, mode, width, driver: Box::new(TestCounterDriver::default()) } }
++    pub(crate) fn for_test(id: u32, depth: u32, mode: u32, width: u32) -> Self { Self { id, name: "test_counter".into(), depth, mode, width, driver: Box::new(TestCounterDriver::new(depth)) } }
+ }
+ 
+ fn check_width(value: u64, width: u32) -> Result<(), CounterError> { if width < 64 && value >= (1u64 << width) { Err(CounterError::ValueOutOfRange { value, bits: width }) } else { Ok(()) } }
+ fn driver_error(code: XilVitisNetP4ReturnType) -> CounterError { CounterError::Driver { name: code_to_name(code), code } }
+ 
+ #[cfg(test)]
+-#[derive(Default)] struct TestCounterDriver { packets: u64, bytes: u64 }
++struct TestCounterDriver { packets: Vec<u64>, bytes: Vec<u64>, fail_write_index: Option<u32> }
++#[cfg(test)]
++impl TestCounterDriver { fn new(depth: u32) -> Self { Self { packets: vec![0; depth as usize], bytes: vec![0; depth as usize], fail_write_index: None } } }
+ #[cfg(test)]
+ impl CounterDriver for TestCounterDriver {
+-    fn read_simple(&mut self, value: &mut u64, _index: u32) -> XilVitisNetP4ReturnType { *value = self.packets; XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
+-    fn write_simple(&mut self, value: u64, _index: u32) -> XilVitisNetP4ReturnType { self.packets = value; XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
+-    fn read_combo(&mut self, packets: &mut u64, bytes: &mut u64, _index: u32) -> XilVitisNetP4ReturnType { *packets = self.packets; *bytes = self.bytes; XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
+-    fn write_combo(&mut self, packets: u64, bytes: u64, _index: u32) -> XilVitisNetP4ReturnType { self.packets = packets; self.bytes = bytes; XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
++    fn read_simple(&mut self, value: &mut u64, index: u32) -> XilVitisNetP4ReturnType { *value = self.packets[index as usize]; XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
++    fn write_simple(&mut self, value: u64, index: u32) -> XilVitisNetP4ReturnType { if self.fail_write_index == Some(index) { return 1; } self.packets[index as usize] = value; XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
++    fn read_combo(&mut self, packets: &mut u64, bytes: &mut u64, index: u32) -> XilVitisNetP4ReturnType { *packets = self.packets[index as usize]; *bytes = self.bytes[index as usize]; XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
++    fn write_combo(&mut self, packets: u64, bytes: u64, index: u32) -> XilVitisNetP4ReturnType { if self.fail_write_index == Some(index) { return 1; } self.packets[index as usize] = packets; self.bytes[index as usize] = bytes; XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
+ }
+ 
+ #[cfg(test)] mod tests {
+@@ -145,4 +169,27 @@ impl CounterDriver for TestCounterDriver {
+         assert!(matches!(counter.read(CounterEntry { counter_id: 7, index: Some(Index { index: 0 }), data: None }), Err(CounterError::Driver { code: 1, .. })));
+         assert!(matches!(counter.modify(CounterEntry { counter_id: 7, index: Some(Index { index: 0 }), data: Some(CounterData { packet_count: 1, byte_count: 0 }) }), Err(CounterError::Driver { code: 1, .. })));
+     }
++    #[test] fn all_index_modify_and_read_are_index_ordered() {
++        for (mode, packets, bytes) in [(PACKETS, 12, 0), (BYTES, 0, 34), (PACKETS_AND_BYTES, 56, 78)] {
++            let mut counter = Counter::for_test(7, 4, mode, 64);
++            counter.modify(CounterEntry { counter_id: 7, index: None, data: Some(CounterData { packet_count: packets, byte_count: bytes }) }).unwrap();
++            for index in 0..4 {
++                let result = counter.read_index(index).unwrap();
++                assert_eq!(result.index.unwrap().index, index as i64);
++                assert_eq!(result.data.unwrap(), CounterData { packet_count: packets, byte_count: bytes });
++            }
++        }
++    }
++    #[test] fn all_index_modify_validates_before_writing_and_reports_partial_driver_failure() {
++        let mut invalid = Counter::for_test(7, 4, PACKETS, 8);
++        assert!(invalid.modify(CounterEntry { counter_id: 7, index: None, data: Some(CounterData { packet_count: 256, byte_count: 0 }) }).is_err());
++        assert_eq!(invalid.read_index(0).unwrap().data.unwrap().packet_count, 0);
++
++        let mut failing = Counter { id: 7, name: "failing".into(), depth: 4, mode: PACKETS, width: 64, driver: Box::new(TestCounterDriver { packets: vec![0; 4], bytes: vec![0; 4], fail_write_index: Some(2) }) };
++        assert!(matches!(failing.modify(CounterEntry { counter_id: 7, index: None, data: Some(CounterData { packet_count: 9, byte_count: 0 }) }), Err(CounterError::Driver { .. })));
++        assert_eq!(failing.read_index(0).unwrap().data.unwrap().packet_count, 9);
++        assert_eq!(failing.read_index(1).unwrap().data.unwrap().packet_count, 9);
++        assert_eq!(failing.read_index(2).unwrap().data.unwrap().packet_count, 0);
++        assert_eq!(failing.read_index(3).unwrap().data.unwrap().packet_count, 0);
++    }
+ }

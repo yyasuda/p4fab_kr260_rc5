@@ -1,0 +1,12 @@
+# Not started by multi-user.target: the service waits for p4fab-kernel-log.service, which itself waits
+# for multi-user.target.  90 s leaves time to log in and run "p4fab-autoload manual" before a load.
+[Unit]
+Description=Load the P4Fab runtime after the boot (only in Automatic mode, only under the P4Fab kernel)
+ConditionKernelVersion=@KERNEL_RELEASE@
+
+[Timer]
+OnBootSec=90s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

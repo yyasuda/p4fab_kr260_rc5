@@ -1,0 +1,725 @@
+diff --git a/src/cli.rs b/src/cli.rs
+index 051e966..3e6c126 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -40,5 +40,7 @@ pub enum Commands {
+         program_file: PathBuf,
+         #[arg(value_name = "TARGET_NAME")]
+         target_name: String,
++        #[arg(long, value_name = "GENERATED_SV_PACKAGE")]
++        register_metadata: Option<PathBuf>,
+     },
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index fd2a45a..ef01dd8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -95,10 +95,12 @@ pub mod target {
+         pub mod device;
+         pub mod error;
+         pub mod table;
++        pub mod register;
+         pub use device::Device;
+         pub use error::DeviceError;
+         pub use error::TableError;
+         pub use table::Table;
++        pub use register::{Register, RegisterError};
+     }
+ }
+ 
+diff --git a/src/main.rs b/src/main.rs
+index ae4e5c9..ed4b984 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -20,8 +20,9 @@ fn main() {
+             library_file,
+             program_file,
+             target_name,
++            register_metadata,
+         } => {
+-            if let Err(err) = GenerateTargetConfigProcess::new(library_file.clone(), program_file.clone(), target_name.clone()).execute() {
++            if let Err(err) = GenerateTargetConfigProcess::new(library_file.clone(), program_file.clone(), target_name.clone(), register_metadata.clone()).execute() {
+                 logging::chain_error("Failed to generate target", &err);
+                 exit(1);
+             }
+diff --git a/src/server/service.rs b/src/server/service.rs
+index 09ca24e..a7f8fe6 100644
+--- a/src/server/service.rs
++++ b/src/server/service.rs
+@@ -3,6 +3,7 @@ use crate::server::connection::Connection;
+ use crate::server::subscriber::Subscriber;
+ use crate::target::models::Device;
+ use crate::target::models::TableError;
++use crate::target::models::RegisterError;
+ use crate::target::driver::{
+     XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_CAM_ERR_DUPLICATE_FOUND as CAM_DUPLICATE,
+     XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_CAM_ERR_FULL as CAM_FULL,
+@@ -12,6 +13,7 @@ use crate::target::driver::{
+     XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_GENERAL_ERR_NULL_PARAM as NULL_PARAM,
+     XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_TABLE_ERR_ACTION_NOT_FOUND as ACTION_NOT_FOUND,
+     XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_TABLE_ERR_INVALID_ACTION_ID as INVALID_ACTION_ID,
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_REGISTER_ERR_INVALID_INDEX as REGISTER_INVALID_INDEX,
+ };
+ use p4runtime::p4::config::v1::P4Info;
+ use p4runtime::p4::v1::CapabilitiesRequest;
+@@ -87,6 +89,16 @@ fn table_error_status(error: TableError) -> Status {
+     }
+ }
+ 
++fn register_error_status(error: RegisterError) -> Status {
++    let message = format!("Register operation failed: {}", error);
++    match error {
++        RegisterError::InvalidArgument(_) => Status::invalid_argument(message),
++        RegisterError::InvalidIndex { .. } => Status::out_of_range(message),
++        RegisterError::Driver { code, .. } if code == REGISTER_INVALID_INDEX => Status::out_of_range(message),
++        RegisterError::Driver { .. } => Status::internal(message),
++    }
++}
++
+ fn wildcard_table_filter_has_other_fields(filter: &p4runtime::p4::v1::TableEntry) -> bool {
+     let mut without_table_id = filter.clone();
+     without_table_id.table_id = 0;
+@@ -122,6 +134,7 @@ async fn read_table_entities(
+ 
+ async fn read_entity_batch(
+     tables: &HashMap<u32, tokio::sync::RwLock<crate::target::models::Table>>,
++    registers: &HashMap<u32, tokio::sync::Mutex<crate::target::models::Register>>,
+     entities: Vec<Entity>,
+ ) -> Result<Vec<Entity>, Status> {
+     let mut responses = Vec::new();
+@@ -130,6 +143,13 @@ async fn read_entity_batch(
+             Some(p4runtime::p4::v1::entity::Entity::TableEntry(filter)) => {
+                 responses.extend(read_table_entities(tables, filter).await?);
+             }
++            Some(p4runtime::p4::v1::entity::Entity::RegisterEntry(filter)) => {
++                if filter.register_id == 0 { return Err(Status::unimplemented("wildcard RegisterEntry Read is not supported")); }
++                let lock = registers.get(&filter.register_id).ok_or_else(|| Status::not_found(format!("Register {} not found", filter.register_id)))?;
++                let mut register = lock.lock().await;
++                let entry = register.read(filter).map_err(register_error_status)?;
++                responses.push(Entity { entity: Some(p4runtime::p4::v1::entity::Entity::RegisterEntry(entry)) });
++            }
+             None => return Err(Status::invalid_argument("Read entity must be set")),
+             _ => return Err(Status::unimplemented("Read entity type not supported")),
+         }
+@@ -137,6 +157,17 @@ async fn read_entity_batch(
+     Ok(responses)
+ }
+ 
++async fn apply_register_update(
++    registers: &HashMap<u32, tokio::sync::Mutex<crate::target::models::Register>>,
++    entry: p4runtime::p4::v1::RegisterEntry,
++    update_type: p4runtime::p4::v1::update::Type,
++) -> Result<(), Status> {
++    if update_type != p4runtime::p4::v1::update::Type::Modify { return Err(Status::invalid_argument("RegisterEntry only supports MODIFY")); }
++    let id = entry.register_id;
++    let lock = registers.get(&id).ok_or_else(|| Status::not_found(format!("Register {} not found", id)))?;
++    lock.lock().await.modify(entry).map_err(register_error_status)
++}
++
+ impl P4RuntimeService {
+     pub fn new(config: ServerConfig, devices: HashMap<u64, Device>) -> Self {
+         Self {
+@@ -184,6 +215,9 @@ impl P4Runtime for P4RuntimeService {
+                         return Err(table_error_status(e));
+                     }
+                 }
++                Some(p4runtime::p4::v1::entity::Entity::RegisterEntry(register_entry)) => {
++                    apply_register_update(device.registers.as_ref(), register_entry, update_type).await?;
++                }
+                 _ => {
+                     return Err(Status::unimplemented("Entity type not supported"));
+                 }
+@@ -206,9 +240,10 @@ impl P4Runtime for P4RuntimeService {
+         let (tx, rx) = mpsc::channel(100);
+         let entities = req.entities;
+         let tables = Arc::clone(&device.tables);
++        let registers = Arc::clone(&device.registers);
+ 
+         tokio::spawn(async move {
+-            let response_entities = match read_entity_batch(tables.as_ref(), entities).await {
++            let response_entities = match read_entity_batch(tables.as_ref(), registers.as_ref(), entities).await {
+                 Ok(response_entities) => response_entities,
+                 Err(status) => {
+                     let _ = tx.send(Err(status)).await;
+@@ -328,6 +363,7 @@ mod tests {
+     use p4runtime::p4::config::v1::{P4Info, PkgInfo};
+     use p4runtime::p4::v1::field_match::{Exact, FieldMatchType};
+     use p4runtime::p4::v1::{FieldMatch, TableEntry};
++    use p4runtime::p4::v1::{RegisterEntry, Index, P4Data, p4_data};
+     use crate::target::models::Table;
+     use crate::target::schema::TargetConfigSchema;
+     use tonic::Code;
+@@ -499,6 +535,7 @@ mod tests {
+         let tables = read_tables();
+         let result = read_entity_batch(
+             &tables,
++            &HashMap::new(),
+             vec![
+                 table_entity(read_entry([2, 0, 0, 0, 2, 2])),
+                 table_entity(read_entry([2, 0, 0, 0, 2, 1])),
+@@ -521,10 +558,11 @@ mod tests {
+     #[tokio::test]
+     async fn missing_and_unsupported_read_entities_are_rejected() {
+         let tables = read_tables();
+-        let status = read_entity_batch(&tables, vec![Entity::default()]).await.unwrap_err();
++        let status = read_entity_batch(&tables, &HashMap::new(), vec![Entity::default()]).await.unwrap_err();
+         assert_eq!(status.code(), Code::InvalidArgument);
+         let status = read_entity_batch(
+             &tables,
++            &HashMap::new(),
+             vec![Entity {
+                 entity: Some(p4runtime::p4::v1::entity::Entity::CounterEntry(Default::default())),
+             }],
+@@ -533,4 +571,16 @@ mod tests {
+         .unwrap_err();
+         assert_eq!(status.code(), Code::Unimplemented);
+     }
++
++    #[tokio::test]
++    async fn register_modify_and_read_dispatch_through_standard_entities() {
++        let mut registers = HashMap::new();
++        registers.insert(7, tokio::sync::Mutex::new(crate::target::models::Register::for_test(7, 4, 13)));
++        let entry = RegisterEntry { register_id: 7, index: Some(Index { index: 2 }), data: Some(P4Data { data: Some(p4_data::Data::Bitstring(vec![0x12, 0x34])) }) };
++        apply_register_update(&registers, entry, p4runtime::p4::v1::update::Type::Modify).await.unwrap();
++        let response = read_entity_batch(&HashMap::new(), &registers, vec![Entity { entity: Some(p4runtime::p4::v1::entity::Entity::RegisterEntry(RegisterEntry { register_id: 7, index: Some(Index { index: 2 }), data: None })) }]).await.unwrap();
++        let Some(p4runtime::p4::v1::entity::Entity::RegisterEntry(result)) = response[0].entity.as_ref() else { panic!("missing RegisterEntry") };
++        assert_eq!(result.data.as_ref().unwrap().data, Some(p4_data::Data::Bitstring(vec![0x12, 0x34])));
++        assert_eq!(apply_register_update(&registers, RegisterEntry { register_id: 7, index: Some(Index { index: 0 }), data: None }, p4runtime::p4::v1::update::Type::Insert).await.unwrap_err().code(), Code::InvalidArgument);
++    }
+ }
+diff --git a/src/target/error.rs b/src/target/error.rs
+index b5fdbba..b6859b1 100644
+--- a/src/target/error.rs
++++ b/src/target/error.rs
+@@ -7,4 +7,10 @@ pub enum GenerateTargetConfigProcessError {
+ 
+     #[error("Failed to json")]
+     Json(#[from] crate::utils::serde::JsonError),
++
++    #[error("Failed to read generated metadata '{path}'")]
++    MetadataRead { path: std::path::PathBuf, #[source] source: std::io::Error },
++
++    #[error("Invalid generated register metadata: {0}")]
++    Metadata(String),
+ }
+diff --git a/src/target/models/device.rs b/src/target/models/device.rs
+index 0b62fa3..392352b 100644
+--- a/src/target/models/device.rs
++++ b/src/target/models/device.rs
+@@ -8,6 +8,7 @@ use crate::target::driver::XilVitisNetP4TargetCtx;
+ use crate::target::driver::XilVitisNetP4TargetExit;
+ use crate::target::driver::XilVitisNetP4TargetInit;
+ use crate::target::models::Table;
++use crate::target::models::Register;
+ use crate::target::schema::TargetConfigSchema;
+ use crate::target::user_context::UserContext;
+ use crate::target::user_context::user_log;
+@@ -17,13 +18,14 @@ use crate::utils::driver::code_to_name;
+ use p4runtime::p4::config::v1::P4Info;
+ use std::collections::HashMap;
+ use std::sync::Arc;
+-use tokio::sync::RwLock;
++use tokio::sync::{RwLock, Mutex};
+ use tracing::warn;
+ 
+ #[derive(Debug)]
+ pub struct Device {
+     pub id: u64,
+     pub tables: Arc<HashMap<u32, RwLock<Table>>>,
++    pub registers: Arc<HashMap<u32, Mutex<Register>>>,
+     pub interface: XilVitisNetP4EnvIf,
+     pub target_schema: TargetConfigSchema,
+     pub target_config: XilVitisNetP4TargetConfig,
+@@ -66,6 +68,17 @@ impl Device {
+             let table = Table::new(table_schema.clone(), &mut target_context)?;
+             tables.insert(table_schema.id, RwLock::new(table));
+         }
++        let mut registers = HashMap::new();
++        for register_schema in &target_schema.register_list {
++            let driver_name = register_schema.name_string.to_str().map_err(|_| crate::target::p4info::P4InfoError::Invalid("non-UTF8 register name".into()))?;
++            let matching: Vec<_> = p4_info.registers.iter().filter(|r| r.preamble.as_ref().map(|p| p.alias == driver_name || p.name == driver_name).unwrap_or(false)).collect();
++            if matching.len() != 1 { return Err(crate::target::p4info::P4InfoError::Invalid(format!("register '{}' has {} P4Info matches", driver_name, matching.len())).into()); }
++            let p4register = matching[0];
++            let id = p4register.preamble.as_ref().unwrap().id;
++            let width = crate::target::p4info::register_bitwidth(p4register)?;
++            let register = Register::new(id, driver_name.to_string(), p4register.size as u32, width, &mut target_context)?;
++            registers.insert(id, Mutex::new(register));
++        }
+         Ok(Self {
+             id: config.id,
+             interface: interface,
+@@ -74,6 +87,7 @@ impl Device {
+             target_context: target_context,
+             p4_info: p4_info,
+             tables: Arc::new(tables),
++            registers: Arc::new(registers),
+             subscribers: RwLock::new(Subscribers::new(config.id)),
+         })
+     }
+diff --git a/src/target/models/error.rs b/src/target/models/error.rs
+index 5509ab6..fa6ecf0 100644
+--- a/src/target/models/error.rs
++++ b/src/target/models/error.rs
+@@ -41,4 +41,7 @@ pub enum DeviceError {
+ 
+     #[error("Failed to json")]
+     Table(#[from] TableError),
++
++    #[error("Failed to initialize register: {0}")]
++    Register(#[from] super::register::RegisterError),
+ }
+diff --git a/src/target/models/register.rs b/src/target/models/register.rs
+new file mode 100644
+index 0000000..8a5733c
+--- /dev/null
++++ b/src/target/models/register.rs
+@@ -0,0 +1,170 @@
++use crate::target::driver::{
++    XilVitisNetP4RegisterRead, XilVitisNetP4RegisterTopCtx, XilVitisNetP4RegisterWrite,
++    XilVitisNetP4ReturnType, XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS,
++    XilVitisNetP4TargetCtx, XilVitisNetP4TargetGetRegisterTopByName,
++};
++use crate::utils::driver::code_to_name;
++use p4runtime::p4::v1::{p4_data, Index, P4Data, RegisterEntry};
++use std::ffi::CString;
++
++#[derive(Debug, thiserror::Error)]
++pub enum RegisterError {
++    #[error("invalid argument: {0}")]
++    InvalidArgument(String),
++    #[error("index {index} is outside register depth {depth}")]
++    InvalidIndex { index: i64, depth: u32 },
++    #[error("driver error: {name}({code})")]
++    Driver { name: String, code: XilVitisNetP4ReturnType },
++}
++
++trait RegisterDriver: Send {
++    fn read(&mut self, index: u32, data: &mut [u8]) -> XilVitisNetP4ReturnType;
++    fn write(&mut self, index: u32, data: &mut [u8]) -> XilVitisNetP4ReturnType;
++}
++
++struct Vnp4RegisterDriver { context: *mut XilVitisNetP4RegisterTopCtx }
++unsafe impl Send for Vnp4RegisterDriver {}
++impl RegisterDriver for Vnp4RegisterDriver {
++    fn read(&mut self, index: u32, data: &mut [u8]) -> XilVitisNetP4ReturnType {
++        unsafe { XilVitisNetP4RegisterRead(self.context, index, data.as_mut_ptr()) }
++    }
++    fn write(&mut self, index: u32, data: &mut [u8]) -> XilVitisNetP4ReturnType {
++        unsafe { XilVitisNetP4RegisterWrite(self.context, index, data.as_mut_ptr()) }
++    }
++}
++
++pub struct Register {
++    pub id: u32,
++    pub name: String,
++    pub depth: u32,
++    pub bitwidth: u16,
++    driver: Box<dyn RegisterDriver>,
++}
++
++impl std::fmt::Debug for Register {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Register").field("id", &self.id).field("name", &self.name).field("depth", &self.depth).field("bitwidth", &self.bitwidth).finish()
++    }
++}
++
++impl Register {
++    pub fn new(id: u32, name: String, depth: u32, bitwidth: u16, target: &mut XilVitisNetP4TargetCtx) -> Result<Self, RegisterError> {
++        let c_name = CString::new(name.as_str()).map_err(|_| RegisterError::InvalidArgument("register name contains NUL".into()))?;
++        let mut context = std::ptr::null_mut();
++        let code = unsafe { XilVitisNetP4TargetGetRegisterTopByName(target, c_name.as_ptr() as *mut _, &mut context) };
++        if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS || context.is_null() { return Err(driver_error(code)); }
++        Ok(Self { id, name, depth, bitwidth, driver: Box::new(Vnp4RegisterDriver { context }) })
++    }
++
++    fn validate_index(&self, index: Option<Index>) -> Result<u32, RegisterError> {
++        let index = index.ok_or_else(|| RegisterError::InvalidArgument("single-index operation requires index".into()))?.index;
++        if index < 0 || index as u32 >= self.depth { return Err(RegisterError::InvalidIndex { index: index as i64, depth: self.depth }); }
++        Ok(index as u32)
++    }
++
++    pub fn read(&mut self, request: RegisterEntry) -> Result<RegisterEntry, RegisterError> {
++        if request.register_id != self.id { return Err(RegisterError::InvalidArgument("register ID mismatch".into())); }
++        if request.data.is_some() { return Err(RegisterError::InvalidArgument("Read filter must not include data".into())); }
++        let index = self.validate_index(request.index)?;
++        let mut raw = vec![0u8; usize::from((self.bitwidth + 7) / 8)];
++        let code = self.driver.read(index, &mut raw);
++        if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS { return Err(driver_error(code)); }
++        Ok(RegisterEntry { register_id: self.id, index: Some(Index { index: index as i64 }), data: Some(P4Data { data: Some(p4_data::Data::Bitstring(driver_to_p4(&raw, self.bitwidth))) }) })
++    }
++
++    pub fn modify(&mut self, request: RegisterEntry) -> Result<(), RegisterError> {
++        if request.register_id != self.id { return Err(RegisterError::InvalidArgument("register ID mismatch".into())); }
++        let index = self.validate_index(request.index)?;
++        let Some(p4_data::Data::Bitstring(value)) = request.data.and_then(|x| x.data) else { return Err(RegisterError::InvalidArgument("scalar bit<W> data is required".into())); };
++        let mut raw = p4_to_driver(&value, self.bitwidth)?;
++        let code = self.driver.write(index, &mut raw);
++        if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS { return Err(driver_error(code)); }
++        Ok(())
++    }
++
++    #[cfg(test)]
++    pub(crate) fn for_test(id: u32, depth: u32, bitwidth: u16) -> Self {
++        Self { id, name: "test_register".into(), depth, bitwidth, driver: Box::new(TestRegisterDriver { value: vec![0; usize::from((bitwidth + 7) / 8)] }) }
++    }
++}
++
++#[cfg(test)]
++struct TestRegisterDriver { value: Vec<u8> }
++#[cfg(test)]
++impl RegisterDriver for TestRegisterDriver {
++    fn read(&mut self, _index: u32, data: &mut [u8]) -> XilVitisNetP4ReturnType { data.copy_from_slice(&self.value); XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
++    fn write(&mut self, _index: u32, data: &mut [u8]) -> XilVitisNetP4ReturnType { self.value.copy_from_slice(data); XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS }
++}
++
++fn driver_error(code: XilVitisNetP4ReturnType) -> RegisterError { RegisterError::Driver { name: code_to_name(code), code } }
++
++pub fn p4_to_driver(value: &[u8], bitwidth: u16) -> Result<Vec<u8>, RegisterError> {
++    if value.is_empty() { return Err(RegisterError::InvalidArgument("empty bitstring".into())); }
++    let bytes = usize::from((bitwidth + 7) / 8);
++    let first_nonzero = value.iter().position(|x| *x != 0).unwrap_or(value.len() - 1);
++    let canonical = &value[first_nonzero..];
++    if canonical.len() > bytes { return Err(RegisterError::InvalidArgument("bitstring width overflow".into())); }
++    if bitwidth % 8 != 0 && canonical.len() == bytes && canonical[0] & (0xff << (bitwidth % 8)) != 0 { return Err(RegisterError::InvalidArgument("bitstring width overflow".into())); }
++    let mut raw = vec![0; bytes];
++    for (dst, src) in raw.iter_mut().zip(canonical.iter().rev()) { *dst = *src; }
++    Ok(raw)
++}
++
++pub fn driver_to_p4(raw: &[u8], bitwidth: u16) -> Vec<u8> {
++    let bytes = usize::from((bitwidth + 7) / 8);
++    let mut value: Vec<u8> = raw.iter().take(bytes).rev().copied().collect();
++    if bitwidth % 8 != 0 && !value.is_empty() { value[0] &= (1u8 << (bitwidth % 8)) - 1; }
++    let first_nonzero = value.iter().position(|x| *x != 0).unwrap_or(value.len().saturating_sub(1));
++    value[first_nonzero..].to_vec()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::target::driver::XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_GENERAL_ERR_INTERNAL_ASSERTION;
++    use std::sync::{Arc, Mutex};
++
++    struct MockDriver { value: Arc<Mutex<Vec<u8>>>, fail: XilVitisNetP4ReturnType }
++    impl RegisterDriver for MockDriver {
++        fn read(&mut self, _index: u32, data: &mut [u8]) -> XilVitisNetP4ReturnType {
++            if self.fail != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS { return self.fail; }
++            data.copy_from_slice(&self.value.lock().unwrap()[..data.len()]);
++            self.fail
++        }
++        fn write(&mut self, _index: u32, data: &mut [u8]) -> XilVitisNetP4ReturnType {
++            if self.fail == XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS { *self.value.lock().unwrap() = data.to_vec(); }
++            self.fail
++        }
++    }
++    fn mock(bitwidth: u16, depth: u32, fail: XilVitisNetP4ReturnType) -> (Register, Arc<Mutex<Vec<u8>>>) {
++        let value = Arc::new(Mutex::new(vec![0; usize::from((bitwidth + 7) / 8)]));
++        (Register { id: 7, name: "r".into(), depth, bitwidth, driver: Box::new(MockDriver { value: Arc::clone(&value), fail }) }, value)
++    }
++    #[test]
++    fn scalar_encoding_is_big_endian_p4_and_little_endian_driver() {
++        assert_eq!(p4_to_driver(&[0x12, 0x34], 16).unwrap(), [0x34, 0x12]);
++        assert_eq!(p4_to_driver(&[0x1f, 0xff], 13).unwrap(), [0xff, 0x1f]);
++        assert_eq!(p4_to_driver(&[0, 0, 1], 13).unwrap(), [1, 0]);
++        assert!(p4_to_driver(&[0x20, 0], 13).is_err());
++        assert_eq!(driver_to_p4(&[0x34, 0x12], 16), [0x12, 0x34]);
++        assert_eq!(driver_to_p4(&[0xff, 0xff], 13), [0x1f, 0xff]);
++    }
++
++    #[test]
++    fn modify_and_read_use_driver_without_shadow() {
++        let (mut register, raw) = mock(13, 4, XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS);
++        register.modify(RegisterEntry { register_id: 7, index: Some(Index { index: 2 }), data: Some(P4Data { data: Some(p4_data::Data::Bitstring(vec![0x12, 0x34])) }) }).unwrap();
++        assert_eq!(*raw.lock().unwrap(), vec![0x34, 0x12]);
++        let result = register.read(RegisterEntry { register_id: 7, index: Some(Index { index: 2 }), data: None }).unwrap();
++        assert_eq!(result.data.unwrap().data, Some(p4_data::Data::Bitstring(vec![0x12, 0x34])));
++    }
++
++    #[test]
++    fn invalid_index_data_and_driver_failure_are_reported() {
++        let (mut register, _) = mock(16, 2, XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS);
++        assert!(matches!(register.read(RegisterEntry { register_id: 7, index: Some(Index { index: 2 }), data: None }), Err(RegisterError::InvalidIndex { .. })));
++        assert!(matches!(register.modify(RegisterEntry { register_id: 7, index: Some(Index { index: 0 }), data: None }), Err(RegisterError::InvalidArgument(_))));
++        let (mut failed, _) = mock(16, 2, XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_GENERAL_ERR_INTERNAL_ASSERTION);
++        assert!(matches!(failed.read(RegisterEntry { register_id: 7, index: Some(Index { index: 0 }), data: None }), Err(RegisterError::Driver { .. })));
++    }
++}
+diff --git a/src/target/p4info.rs b/src/target/p4info.rs
+index 4fd3a4e..1ce1e66 100644
+--- a/src/target/p4info.rs
++++ b/src/target/p4info.rs
+@@ -2,7 +2,9 @@ use crate::target::program::MatchType;
+ use crate::target::schema::TargetConfigSchema;
+ use p4runtime::p4::config::v1::action::Param;
+ use p4runtime::p4::config::v1::match_field::{Match, MatchType as P4MatchType};
+-use p4runtime::p4::config::v1::{Action, ActionRef, MatchField, P4Info, PkgInfo, Preamble, Table, TableActionCall};
++use p4runtime::p4::config::v1::{Action, ActionRef, MatchField, P4Info, PkgInfo, Preamble, Table, TableActionCall, Register, P4DataTypeSpec, P4BitstringLikeTypeSpec, P4BitTypeSpec};
++use p4runtime::p4::config::v1::p4_data_type_spec;
++use p4runtime::p4::config::v1::p4_bitstring_like_type_spec;
+ use serde::Deserialize;
+ use std::collections::{HashMap, HashSet};
+ use std::fs::File;
+@@ -27,6 +29,8 @@ struct JsonP4Info {
+     pkg_info: Option<JsonPkgInfo>,
+     tables: Vec<JsonTable>,
+     actions: Vec<JsonAction>,
++    #[serde(default)]
++    registers: Vec<JsonRegister>,
+     #[serde(rename = "typeInfo")]
+     type_info: serde_json::Value,
+ }
+@@ -72,6 +76,22 @@ struct JsonAction { preamble: JsonPreamble, #[serde(default)] params: Vec<JsonPa
+ #[serde(deny_unknown_fields)]
+ struct JsonParam { id: u32, name: String, bitwidth: i32 }
+ 
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonRegister { preamble: JsonPreamble, #[serde(rename = "typeSpec")] type_spec: JsonRegisterTypeSpec, size: i32 }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonRegisterTypeSpec { bitstring: JsonBitstringTypeSpec }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonBitstringTypeSpec { bit: JsonBitTypeSpec }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonBitTypeSpec { bitwidth: i32 }
++
+ fn preamble(value: JsonPreamble) -> Preamble {
+     Preamble { id: value.id, name: value.name, alias: value.alias, ..Default::default() }
+ }
+@@ -110,7 +130,33 @@ pub fn load_json<P: AsRef<Path>>(path: P) -> Result<P4Info, P4InfoError> {
+         if !ids.insert(action.preamble.id) { return Err(P4InfoError::Invalid(format!("duplicate action ID {}", action.preamble.id))); }
+         Ok(Action { preamble: Some(preamble(action.preamble)), params: action.params.into_iter().map(|p| Param { id: p.id, name: p.name, bitwidth: p.bitwidth, ..Default::default() }).collect() })
+     }).collect::<Result<Vec<_>, P4InfoError>>()?;
+-    Ok(P4Info { pkg_info: source.pkg_info.map(|p| PkgInfo { arch: p.arch, ..Default::default() }), tables, actions, ..Default::default() })
++    ids.clear();
++    let registers = source.registers.into_iter().map(|register| {
++        if !ids.insert(register.preamble.id) { return Err(P4InfoError::Invalid(format!("duplicate register ID {}", register.preamble.id))); }
++        if register.size <= 0 || register.type_spec.bitstring.bit.bitwidth <= 0 {
++            return Err(P4InfoError::Invalid("register size and bitwidth must be positive".into()));
++        }
++        Ok(Register {
++            preamble: Some(preamble(register.preamble)),
++            type_spec: Some(P4DataTypeSpec { type_spec: Some(p4_data_type_spec::TypeSpec::Bitstring(P4BitstringLikeTypeSpec {
++                type_spec: Some(p4_bitstring_like_type_spec::TypeSpec::Bit(P4BitTypeSpec { bitwidth: register.type_spec.bitstring.bit.bitwidth })),
++                ..Default::default()
++            })) }),
++            size: register.size,
++            ..Default::default()
++        })
++    }).collect::<Result<Vec<_>, P4InfoError>>()?;
++    Ok(P4Info { pkg_info: source.pkg_info.map(|p| PkgInfo { arch: p.arch, ..Default::default() }), tables, actions, registers, ..Default::default() })
++}
++
++pub fn register_bitwidth(register: &Register) -> Result<u16, P4InfoError> {
++    let Some(p4_data_type_spec::TypeSpec::Bitstring(bits)) = register.type_spec.as_ref().and_then(|x| x.type_spec.as_ref()) else {
++        return Err(P4InfoError::Invalid("only scalar bit<W> registers are supported".into()));
++    };
++    let Some(p4_bitstring_like_type_spec::TypeSpec::Bit(bit)) = bits.type_spec.as_ref() else {
++        return Err(P4InfoError::Invalid("only unsigned bit<W> registers are supported".into()));
++    };
++    u16::try_from(bit.bitwidth).ok().filter(|x| *x > 0).ok_or_else(|| P4InfoError::Invalid("invalid register bitwidth".into()))
+ }
+ 
+ pub fn align_target_config(target: &mut TargetConfigSchema, p4info: &P4Info) -> Result<(), P4InfoError> {
+@@ -213,6 +259,24 @@ pub fn align_target_config(target: &mut TargetConfigSchema, p4info: &P4Info) ->
+     }
+     if aligned_tables.len() != p4info.tables.len() { return Err(P4InfoError::Invalid("table count mismatch".into())); }
+     target.table_list.0 = aligned_tables;
++    if target.register_list.len() != p4info.registers.len() {
++        return Err(P4InfoError::Invalid("register count mismatch".into()));
++    }
++    let mut seen = HashSet::new();
++    for target_register in &target.register_list {
++        let name = target_register.name_string.to_str().map_err(|_| P4InfoError::Invalid("non-UTF8 register name".into()))?;
++        let matches: Vec<&Register> = p4info.registers.iter().filter(|register| register.preamble.as_ref().map(|p| p.alias.as_str() == name || p.name.as_str() == name).unwrap_or(false)).collect();
++        if matches.len() != 1 { return Err(P4InfoError::Invalid(format!("register '{}' has {} P4Info matches", name, matches.len()))); }
++        let register = matches[0];
++        let preamble = register.preamble.as_ref().unwrap();
++        if !seen.insert(preamble.id) { return Err(P4InfoError::Invalid("duplicate aligned register ID".into())); }
++        if register.size <= 0 || register.size as u32 != target_register.config.largest_index + 1 {
++            return Err(P4InfoError::Invalid(format!("register '{}' depth mismatch", name)));
++        }
++        if register_bitwidth(register)? != target_register.config.data_size {
++            return Err(P4InfoError::Invalid(format!("register '{}' width mismatch", name)));
++        }
++    }
+     Ok(())
+ }
+ 
+@@ -284,4 +348,15 @@ mod tests {
+         target.table_list.values_mut().next().unwrap().config.cam_config.format_string = std::ffi::CString::new("47c").unwrap();
+         assert!(align_target_config(&mut target, &p4).is_err());
+     }
++
++    #[test]
++    fn register_fixture_metadata_aligns() {
++        let p4 = load_json(env::var("VNP4_REGISTER_P4INFO_JSON").expect("VNP4_REGISTER_P4INFO_JSON")).unwrap();
++        let mut target = TargetConfigSchema::load_json(env::var("VNP4_REGISTER_TARGET_CONFIG_JSON").expect("VNP4_REGISTER_TARGET_CONFIG_JSON")).unwrap();
++        align_target_config(&mut target, &p4).unwrap();
++        assert_eq!(target.register_list.len(), 2);
++        assert_eq!(p4.registers.len(), 2);
++        assert_eq!(register_bitwidth(&p4.registers[0]).unwrap(), 16);
++        assert_eq!(register_bitwidth(&p4.registers[1]).unwrap(), 13);
++    }
+ }
+diff --git a/src/target/process.rs b/src/target/process.rs
+index c56b09e..dc69edd 100644
+--- a/src/target/process.rs
++++ b/src/target/process.rs
+@@ -5,19 +5,24 @@ use crate::target::schema::TargetConfigSchema;
+ use libloading::Library;
+ use libloading::Symbol;
+ use std::path::PathBuf;
++use std::ffi::CString;
++use std::fs;
++use crate::target::schema::{RegisterConfigSchema, TargetRegisterConfigSchema};
+ 
+ pub struct GenerateTargetConfigProcess {
+     library_file: PathBuf,
+     program_file: PathBuf,
+     target_name: String,
++    register_metadata: Option<PathBuf>,
+ }
+ 
+ impl GenerateTargetConfigProcess {
+-    pub fn new(library_file: PathBuf, program_file: PathBuf, target_name: String) -> Self {
++    pub fn new(library_file: PathBuf, program_file: PathBuf, target_name: String, register_metadata: Option<PathBuf>) -> Self {
+         Self {
+             library_file,
+             program_file,
+             target_name,
++            register_metadata,
+         }
+     }
+ 
+@@ -27,7 +32,18 @@ impl GenerateTargetConfigProcess {
+             let lib = Library::new(self.library_file.as_path())?;
+             let symbol: Symbol<*mut XilVitisNetP4TargetConfig> = lib.get(&self.get_symbol_name())?;
+             let config = *symbol;
+-            let schema = TargetConfigSchema::from_driver_config(*config, program);
++            let mut schema = TargetConfigSchema::from_driver_config(*config, program);
++            if let Some(path) = &self.register_metadata {
++                let generated = parse_generated_registers(path)?;
++                if schema.register_list.is_empty() {
++                    schema.register_list_size = generated.len() as u32;
++                    schema.register_list = generated;
++                } else if !register_lists_equal(&schema.register_list, &generated) {
++                    return Err(GenerateTargetConfigProcessError::Metadata(
++                        "C target configuration and generated SV register metadata differ".into(),
++                    ));
++                }
++            }
+             schema.save_json("target-config.json")?;
+         }
+ 
+@@ -38,3 +54,105 @@ impl GenerateTargetConfigProcess {
+         format!("XilVitisNetP4TargetConfig_{}", self.target_name).into_bytes()
+     }
+ }
++
++fn register_lists_equal(a: &[TargetRegisterConfigSchema], b: &[TargetRegisterConfigSchema]) -> bool {
++    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| {
++        x.name_string == y.name_string
++            && x.config.base_addr == y.config.base_addr
++            && x.config.version == y.config.version
++            && x.config.table_id == y.config.table_id
++            && x.config.largest_index == y.config.largest_index
++            && x.config.data_size == y.config.data_size
++            && x.config.initial_data == y.config.initial_data
++            && x.config.dram == y.config.dram
++    })
++}
++
++fn parse_number(value: &str) -> Result<u64, GenerateTargetConfigProcessError> {
++    let value = value.trim().trim_end_matches(',');
++    if let Some((_, digits)) = value.split_once("'h") {
++        u64::from_str_radix(digits.replace('_', "").as_str(), 16)
++    } else if let Some((_, digits)) = value.split_once("'d") {
++        digits.replace('_', "").parse()
++    } else {
++        value.replace('_', "").parse()
++    }.map_err(|_| GenerateTargetConfigProcessError::Metadata(format!("invalid number '{value}'")))
++}
++
++fn parse_generated_registers(path: &PathBuf) -> Result<Vec<TargetRegisterConfigSchema>, GenerateTargetConfigProcessError> {
++    let text = fs::read_to_string(path).map_err(|source| GenerateTargetConfigProcessError::MetadataRead { path: path.clone(), source })?;
++    let mut constants = std::collections::HashMap::new();
++    for line in text.lines() {
++        let line = line.trim();
++        if line.contains("localparam") && line.contains("BASEADDR") && line.contains('=') {
++            let left = line.split('=').next().unwrap();
++            let name = left.split_whitespace().last().ok_or_else(|| GenerateTargetConfigProcessError::Metadata("malformed BASEADDR declaration".into()))?;
++            let value = line.split('=').nth(1).unwrap().trim().trim_end_matches(';');
++            constants.insert(name.to_string(), parse_number(value)? as usize);
++        }
++    }
++    let lines: Vec<&str> = text.lines().collect();
++    let mut result = Vec::new();
++    let mut i = 0;
++    while i < lines.len() {
++        if !lines[i].contains("XilVitisNetP4TargetRegisterConfig XilVitisNetP4RegisterConfig_") { i += 1; continue; }
++        let end = (i + 40).min(lines.len());
++        let block = &lines[i..end];
++        let field = |key: &str| -> Result<&str, GenerateTargetConfigProcessError> {
++            block.iter().find_map(|line| line.split_once(':').filter(|(lhs, _)| lhs.trim() == key).map(|(_, rhs)| rhs.trim().trim_end_matches(',')))
++                .ok_or_else(|| GenerateTargetConfigProcessError::Metadata(format!("register block missing {key}")))
++        };
++        let name = field("NameStringPtr")?.trim_matches('"');
++        let base_symbol = field("BaseAddr")?;
++        let base_addr = constants.get(base_symbol).copied().ok_or_else(|| GenerateTargetConfigProcessError::Metadata(format!("unknown BaseAddr symbol {base_symbol}")))?;
++        let initial = field("InitialData")?;
++        if initial != "'{default: '0}" { return Err(GenerateTargetConfigProcessError::Metadata(format!("unsupported InitialData for {name}"))); }
++        let dram = match field("dram")? { "1'b0" => false, "1'b1" => true, other => return Err(GenerateTargetConfigProcessError::Metadata(format!("invalid dram value {other}"))) };
++        let data_size = parse_number(field("data_size")?)?;
++        if data_size == 0 || data_size > 4096 { return Err(GenerateTargetConfigProcessError::Metadata(format!("invalid data_size {data_size}"))); }
++        result.push(TargetRegisterConfigSchema {
++            name_string: CString::new(name).map_err(|_| GenerateTargetConfigProcessError::Metadata("register name contains NUL".into()))?,
++            config: RegisterConfigSchema {
++                base_addr,
++                version: parse_number(field("version")?)? as u16,
++                table_id: parse_number(field("table_id")?)? as u16,
++                largest_index: parse_number(field("largest_index")?)? as u32,
++                data_size: data_size as u16,
++                initial_data: vec![0; ((data_size + 31) / 32) as usize],
++                dram,
++            },
++        });
++        i += 1;
++    }
++    if result.is_empty() && text.contains("RegisterListSize  : 0") { return Ok(result); }
++    if result.is_empty() { return Err(GenerateTargetConfigProcessError::Metadata("no generated register definitions found".into())); }
++    let declared = text.lines().find_map(|line| line.split_once(':').filter(|(lhs, _)| lhs.trim() == "RegisterListSize").map(|(_, rhs)| rhs.trim().trim_end_matches(',')))
++        .ok_or_else(|| GenerateTargetConfigProcessError::Metadata("missing RegisterListSize".into()))?;
++    if parse_number(declared)? as usize != result.len() { return Err(GenerateTargetConfigProcessError::Metadata("RegisterListSize does not match definitions".into())); }
++    Ok(result)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn measured_generated_register_metadata_is_parsed() {
++        let path = PathBuf::from(std::env::var("VNP4_REGISTER_SV").expect("VNP4_REGISTER_SV"));
++        let registers = parse_generated_registers(&path).unwrap();
++        assert_eq!(registers.len(), 2);
++        assert_eq!(registers[0].name_string.to_str().unwrap(), "aligned_register");
++        assert_eq!((registers[0].config.base_addr, registers[0].config.largest_index, registers[0].config.data_size), (0x2000, 7, 16));
++        assert_eq!((registers[1].config.base_addr, registers[1].config.largest_index, registers[1].config.data_size), (0x4000, 3, 13));
++    }
++
++    #[test]
++    fn malformed_generated_register_metadata_is_rejected() {
++        let source = std::fs::read_to_string(std::env::var("VNP4_REGISTER_SV").expect("VNP4_REGISTER_SV")).unwrap();
++        let malformed = source.replacen("data_size     : 16", "data_size     : 0", 1);
++        let path = std::env::temp_dir().join(format!("vnp4-register-metadata-{}.sv", std::process::id()));
++        std::fs::write(&path, malformed).unwrap();
++        let result = parse_generated_registers(&path);
++        let _ = std::fs::remove_file(&path);
++        assert!(result.is_err());
++    }
++}

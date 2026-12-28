@@ -1,0 +1,150 @@
+diff --git a/src/server/service.rs b/src/server/service.rs
+index 90bb807..de5a6f5 100644
+--- a/src/server/service.rs
++++ b/src/server/service.rs
+@@ -109,7 +109,7 @@ fn counter_error_status(error: CounterError) -> Status {
+         CounterError::InvalidIndex { .. } | CounterError::ValueOutOfRange { .. } => Status::out_of_range(message),
+         CounterError::Driver { code, .. } if code == COUNTER_INVALID_INDEX => Status::out_of_range(message),
+         CounterError::Driver { code, .. } if matches!(code, COUNTER_INVALID_PACKET | COUNTER_INVALID_BYTE) => Status::out_of_range(message),
+-        CounterError::Driver { .. } => Status::internal(message),
++        CounterError::Driver { .. } | CounterError::ReadModeMismatch { .. } => Status::internal(message),
+     }
+ }
+ 
+diff --git a/src/target/models/counter.rs b/src/target/models/counter.rs
+index b9aa43d..a071b61 100644
+--- a/src/target/models/counter.rs
++++ b/src/target/models/counter.rs
+@@ -1,7 +1,7 @@
+ use crate::target::driver::{
+     XilVitisNetP4CounterComboRead, XilVitisNetP4CounterComboWrite, XilVitisNetP4CounterCtx,
+     XilVitisNetP4CounterSimpleRead, XilVitisNetP4CounterSimpleWrite, XilVitisNetP4ReturnType,
+-    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS, XilVitisNetP4TargetCtx,
++    XilVitisNetP4EnvIf, XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS, XilVitisNetP4TargetCtx,
+     XilVitisNetP4TargetGetCounterByName,
+ };
+ use crate::utils::driver::code_to_name;
+@@ -13,6 +13,8 @@ const BYTES: u32 = 1;
+ const PACKETS_AND_BYTES: u32 = 2;
+ const COMBO_PACKET_MAX: u64 = (1u64 << 29) - 1;
+ const COMBO_BYTE_MAX: u64 = (1u64 << 35) - 1;
++const READ_MODE_CONTROL_OFFSET: usize = 0x0c;
++const READ_WITHOUT_CLEAR: u32 = 1;
+ 
+ #[derive(Debug, thiserror::Error)]
+ pub enum CounterError {
+@@ -24,6 +26,8 @@ pub enum CounterError {
+     ValueOutOfRange { value: u64, bits: u32 },
+     #[error("driver error: {name}({code})")]
+     Driver { name: String, code: XilVitisNetP4ReturnType },
++    #[error("counter read mode readback 0x{readback:08x} does not enable read-without-clear")]
++    ReadModeMismatch { readback: u32 },
+ }
+ 
+ trait CounterDriver: Send {
+@@ -48,12 +52,13 @@ impl std::fmt::Debug for Counter {
+ }
+ 
+ impl Counter {
+-    pub fn new(id: u32, name: String, depth: u32, mode: u32, width: u32, target: &mut XilVitisNetP4TargetCtx) -> Result<Self, CounterError> {
++    pub fn new(id: u32, name: String, depth: u32, mode: u32, width: u32, base_addr: usize, target: &mut XilVitisNetP4TargetCtx, interface: &mut XilVitisNetP4EnvIf) -> Result<Self, CounterError> {
+         if !matches!(mode, PACKETS | BYTES | PACKETS_AND_BYTES) || width == 0 || width > 64 { return Err(CounterError::InvalidArgument("unsupported counter schema".into())); }
+         let c_name = CString::new(name.as_str()).map_err(|_| CounterError::InvalidArgument("counter name contains NUL".into()))?;
+         let mut context = std::ptr::null_mut();
+         let code = unsafe { XilVitisNetP4TargetGetCounterByName(target, c_name.as_ptr() as *mut _, &mut context) };
+         if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS || context.is_null() { return Err(driver_error(code)); }
++        configure_non_destructive_read(interface, base_addr)?;
+         Ok(Self { id, name, depth, mode, width, driver: Box::new(Vnp4CounterDriver { context }) })
+     }
+     fn index(&self, index: Index) -> Result<u32, CounterError> {
+@@ -125,6 +130,23 @@ impl Counter {
+     pub(crate) fn for_test(id: u32, depth: u32, mode: u32, width: u32) -> Self { Self { id, name: "test_counter".into(), depth, mode, width, driver: Box::new(TestCounterDriver::new(depth)) } }
+ }
+ 
++// UG1308: base + 0x0c bit 0 selects read-without-clear; set it for every Counter context because the hardware default is clear-on-read.
++fn configure_non_destructive_read(interface: &mut XilVitisNetP4EnvIf, base_addr: usize) -> Result<(), CounterError> {
++    let read = interface.WordRead32.ok_or_else(|| CounterError::InvalidArgument("Counter MMIO read callback is missing".into()))?;
++    let write = interface.WordWrite32.ok_or_else(|| CounterError::InvalidArgument("Counter MMIO write callback is missing".into()))?;
++    let address = base_addr + READ_MODE_CONTROL_OFFSET;
++    let mut value = 0;
++    let code = unsafe { read(interface, address, &mut value) };
++    if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS { return Err(driver_error(code)); }
++    let code = unsafe { write(interface, address, value | READ_WITHOUT_CLEAR) };
++    if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS { return Err(driver_error(code)); }
++    let mut readback = 0;
++    let code = unsafe { read(interface, address, &mut readback) };
++    if code != XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS { return Err(driver_error(code)); }
++    if readback & READ_WITHOUT_CLEAR == 0 { return Err(CounterError::ReadModeMismatch { readback }); }
++    Ok(())
++}
++
+ fn check_width(value: u64, width: u32) -> Result<(), CounterError> { if width < 64 && value >= (1u64 << width) { Err(CounterError::ValueOutOfRange { value, bits: width }) } else { Ok(()) } }
+ fn driver_error(code: XilVitisNetP4ReturnType) -> CounterError { CounterError::Driver { name: code_to_name(code), code } }
+ 
+@@ -142,6 +164,27 @@ impl CounterDriver for TestCounterDriver {
+ 
+ #[cfg(test)] mod tests {
+     use super::*;
++    use std::os::raw::c_void;
++
++    #[derive(Default)]
++    struct ReadModeMmio { value: u32, reads: Vec<usize>, writes: Vec<(usize, u32)>, fail_read: bool, fail_write: bool, ignore_write: bool }
++    unsafe extern "C" fn read_mode_read(interface: *mut XilVitisNetP4EnvIf, address: usize, data: *mut u32) -> XilVitisNetP4ReturnType {
++        let state = unsafe { &mut *((*interface).UserCtx as *mut ReadModeMmio) };
++        state.reads.push(address);
++        if state.fail_read { return 1; }
++        unsafe { *data = state.value; }
++        XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS
++    }
++    unsafe extern "C" fn read_mode_write(interface: *mut XilVitisNetP4EnvIf, address: usize, data: u32) -> XilVitisNetP4ReturnType {
++        let state = unsafe { &mut *((*interface).UserCtx as *mut ReadModeMmio) };
++        state.writes.push((address, data));
++        if state.fail_write { return 1; }
++        if !state.ignore_write { state.value = data; }
++        XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_SUCCESS
++    }
++    fn read_mode_interface(state: &mut ReadModeMmio) -> XilVitisNetP4EnvIf {
++        XilVitisNetP4EnvIf { UserCtx: state as *mut _ as *mut c_void, WordWrite32: Some(read_mode_write), WordRead32: Some(read_mode_read), LogError: None, LogInfo: None, DebugFlags: 0 }
++    }
+ 
+     struct FailingDriver;
+     impl CounterDriver for FailingDriver {
+@@ -192,4 +235,25 @@ impl CounterDriver for TestCounterDriver {
+         assert_eq!(failing.read_index(2).unwrap().data.unwrap().packet_count, 0);
+         assert_eq!(failing.read_index(3).unwrap().data.unwrap().packet_count, 0);
+     }
++    #[test] fn non_destructive_read_mode_is_set_with_rmw_and_readback() {
++        let mut state = ReadModeMmio { value: 0xa0, ..Default::default() };
++        let mut interface = read_mode_interface(&mut state);
++        configure_non_destructive_read(&mut interface, 0x6000).unwrap();
++        assert_eq!(state.reads, vec![0x600c, 0x600c]);
++        assert_eq!(state.writes, vec![(0x600c, 0xa1)]);
++        assert_eq!(state.value, 0xa1);
++    }
++    #[test] fn non_destructive_read_mode_reports_mmio_and_readback_failures() {
++        let mut read_failure = ReadModeMmio { fail_read: true, ..Default::default() };
++        let mut interface = read_mode_interface(&mut read_failure);
++        assert!(matches!(configure_non_destructive_read(&mut interface, 0x2000), Err(CounterError::Driver { .. })));
++
++        let mut write_failure = ReadModeMmio { fail_write: true, ..Default::default() };
++        let mut interface = read_mode_interface(&mut write_failure);
++        assert!(matches!(configure_non_destructive_read(&mut interface, 0x4000), Err(CounterError::Driver { .. })));
++
++        let mut mismatch = ReadModeMmio { ignore_write: true, ..Default::default() };
++        let mut interface = read_mode_interface(&mut mismatch);
++        assert!(matches!(configure_non_destructive_read(&mut interface, 0x6000), Err(CounterError::ReadModeMismatch { readback: 0 })));
++    }
+ }
+diff --git a/src/target/models/device.rs b/src/target/models/device.rs
+index f30ff64..bb43542 100644
+--- a/src/target/models/device.rs
++++ b/src/target/models/device.rs
+@@ -87,7 +87,7 @@ impl Device {
+             let matching: Vec<_> = p4_info.counters.iter().filter(|c| c.preamble.as_ref().map(|p| p.alias == driver_name || p.name == driver_name).unwrap_or(false)).collect();
+             if matching.len() != 1 { return Err(crate::target::p4info::P4InfoError::Invalid(format!("counter '{}' has {} P4Info matches", driver_name, matching.len())).into()); }
+             let id = matching[0].preamble.as_ref().unwrap().id;
+-            let counter = Counter::new(id, driver_name.to_string(), counter_schema.config.num_counters, counter_schema.config.counter_type, counter_schema.config.width, &mut target_context)?;
++            let counter = Counter::new(id, driver_name.to_string(), counter_schema.config.num_counters, counter_schema.config.counter_type, counter_schema.config.width, counter_schema.config.base_addr, &mut target_context, &mut interface)?;
+             counters.insert(id, Mutex::new(counter));
+         }
+         Ok(Self {

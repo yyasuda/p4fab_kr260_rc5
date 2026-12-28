@@ -1,0 +1,26 @@
+From: P4Fab P4Runtime porting
+Subject: [PATCH] target: use the VNP4 2.5 main-control pipeline
+
+VNP4 2.5 names the match/action pipeline `main_control` in the generated
+Program JSON, following the XilinxPipeline architecture parameter.  Use that
+name instead of the older server assumption `ingress`.
+
+---
+ src/target/program/program.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/target/program/program.rs b/src/target/program/program.rs
+index 77af15d..5b9fbc8 100644
+--- a/src/target/program/program.rs
++++ b/src/target/program/program.rs
+@@ -60,7 +60,7 @@ impl Program {
+     }
+ 
+     pub fn get_ingress_pipeline(&self) -> Pipeline {
+-        let pipeline = self.get_pipeline("ingress".to_string());
++        let pipeline = self.get_pipeline("main_control".to_string());
+         return pipeline.unwrap();
+     }
+ 
+-- 
+2.43.0

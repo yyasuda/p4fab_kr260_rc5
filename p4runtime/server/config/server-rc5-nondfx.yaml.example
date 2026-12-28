@@ -1,0 +1,22 @@
+# P4Fab RC5 non-DFX P4Runtime Server configuration template.
+# Based on the YAML used in the RC5 final regression (08-6-4).
+#
+# Pass this file to scripts/install_p4runtime.sh --server-config.
+# - targetConfig/p4Info are rewritten by the standard loader to
+#   ~/p4fab-runtime/releases/<package-id>/{target-config.json,p4fab.p4info.json}.
+#   Keep exactly one line of each; the value written here is not used.
+# - Do not put any /tmp path in this file (the installer and loader reject it).
+# - mmio: VNP4 AXI4-Lite aperture of the 1 MiB hardware ABI (base 0xA0000000, size 0x100000).
+# - cpuPort: GEM2 netdev used as the CPU port.
+server:
+  address: 0.0.0.0
+  port: 50051
+devices:
+  - id: 1
+    mmio:
+      path: /dev/mem
+      size: 1048576
+      offset: 0xA0000000
+    cpuPort: eth2
+    targetConfig: /home/ubuntu/p4fab-runtime/releases/PLACEHOLDER/target-config.json
+    p4Info: /home/ubuntu/p4fab-runtime/releases/PLACEHOLDER/p4fab.p4info.json

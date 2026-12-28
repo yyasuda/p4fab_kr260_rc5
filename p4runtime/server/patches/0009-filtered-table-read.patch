@@ -1,0 +1,529 @@
+diff --git a/src/server/service.rs b/src/server/service.rs
+index 4d15338..09ca24e 100644
+--- a/src/server/service.rs
++++ b/src/server/service.rs
+@@ -74,6 +74,7 @@ fn table_error_status(error: TableError) -> Status {
+         TableError::NotFoundKey => Status::not_found(message),
+         TableError::ResourceExhausted => Status::resource_exhausted(message),
+         TableError::InvalidArgument(_) | TableError::NotSupported => Status::invalid_argument(message),
++        TableError::Unimplemented(_) => Status::unimplemented(message),
+         TableError::Driver { code, .. } if code == CAM_DUPLICATE => Status::already_exists(message),
+         TableError::Driver { code, .. } if code == CAM_KEY_NOT_FOUND => Status::not_found(message),
+         TableError::Driver { code, .. } if code == CAM_FULL => Status::resource_exhausted(message),
+@@ -86,6 +87,56 @@ fn table_error_status(error: TableError) -> Status {
+     }
+ }
+ 
++fn wildcard_table_filter_has_other_fields(filter: &p4runtime::p4::v1::TableEntry) -> bool {
++    let mut without_table_id = filter.clone();
++    without_table_id.table_id = 0;
++    without_table_id != p4runtime::p4::v1::TableEntry::default()
++}
++
++async fn read_table_entities(
++    tables: &HashMap<u32, tokio::sync::RwLock<crate::target::models::Table>>,
++    filter: p4runtime::p4::v1::TableEntry,
++) -> Result<Vec<Entity>, Status> {
++    let table_id = filter.table_id;
++    let mut entries = Vec::new();
++    if table_id == 0 {
++        if wildcard_table_filter_has_other_fields(&filter) {
++            return Err(Status::invalid_argument("table ID 0 wildcard cannot be combined with another TableEntry filter"));
++        }
++        for table_lock in tables.values() {
++            let table = table_lock.read().await;
++            entries.extend(table.read_filtered(&filter).map_err(table_error_status)?);
++        }
++    } else {
++        let table_lock = tables.get(&table_id).ok_or_else(|| Status::not_found(format!("Table {} not found", table_id)))?;
++        let table = table_lock.read().await;
++        entries = table.read_filtered(&filter).map_err(table_error_status)?;
++    }
++    Ok(entries
++        .into_iter()
++        .map(|table_entry| Entity {
++            entity: Some(p4runtime::p4::v1::entity::Entity::TableEntry(table_entry)),
++        })
++        .collect())
++}
++
++async fn read_entity_batch(
++    tables: &HashMap<u32, tokio::sync::RwLock<crate::target::models::Table>>,
++    entities: Vec<Entity>,
++) -> Result<Vec<Entity>, Status> {
++    let mut responses = Vec::new();
++    for entity in entities {
++        match entity.entity {
++            Some(p4runtime::p4::v1::entity::Entity::TableEntry(filter)) => {
++                responses.extend(read_table_entities(tables, filter).await?);
++            }
++            None => return Err(Status::invalid_argument("Read entity must be set")),
++            _ => return Err(Status::unimplemented("Read entity type not supported")),
++        }
++    }
++    Ok(responses)
++}
++
+ impl P4RuntimeService {
+     pub fn new(config: ServerConfig, devices: HashMap<u64, Device>) -> Self {
+         Self {
+@@ -148,45 +199,27 @@ impl P4Runtime for P4RuntimeService {
+ 
+         let device_id = req.device_id;
+         let device = self.devices.get(&device_id).ok_or_else(|| Status::not_found(format!("Device {} not found", device_id)))?;
++        if !req.role.is_empty() {
++            return Err(Status::unimplemented("Read role filter is not supported by the single-client server"));
++        }
+ 
+         let (tx, rx) = mpsc::channel(100);
+         let entities = req.entities;
+         let tables = Arc::clone(&device.tables);
+ 
+         tokio::spawn(async move {
+-            for entity in entities {
+-                let response_entities = match entity.entity {
+-                    Some(p4runtime::p4::v1::entity::Entity::TableEntry(table_entry)) => {
+-                        let table_id = table_entry.table_id;
+-                        let table_lock = match tables.get(&table_id) {
+-                            Some(lock) => lock,
+-                            None => {
+-                                let _ = tx.send(Err(Status::not_found(format!("Table {} not found", table_id)))).await;
+-                                return;
+-                            }
+-                        };
+-                        let table = table_lock.read().await;
+-                        table
+-                            .entries
+-                            .values()
+-                            .cloned()
+-                            .map(|table_entry| Entity {
+-                                entity: Some(p4runtime::p4::v1::entity::Entity::TableEntry(table_entry)),
+-                            })
+-                            .collect()
+-                    }
+-                    _ => {
+-                        vec![]
+-                    }
+-                };
+-
+-                for resp_entity in response_entities {
+-                    let read_response = ReadResponse { entities: vec![resp_entity] };
+-
+-                    if tx.send(Ok(read_response)).await.is_err() {
+-                        warn!("Client disconnected during read");
+-                        return;
+-                    }
++            let response_entities = match read_entity_batch(tables.as_ref(), entities).await {
++                Ok(response_entities) => response_entities,
++                Err(status) => {
++                    let _ = tx.send(Err(status)).await;
++                    return;
++                }
++            };
++            for resp_entity in response_entities {
++                let read_response = ReadResponse { entities: vec![resp_entity] };
++                if tx.send(Ok(read_response)).await.is_err() {
++                    warn!("Client disconnected during read");
++                    return;
+                 }
+             }
+ 
+@@ -293,6 +326,10 @@ impl P4Runtime for P4RuntimeService {
+ mod tests {
+     use super::*;
+     use p4runtime::p4::config::v1::{P4Info, PkgInfo};
++    use p4runtime::p4::v1::field_match::{Exact, FieldMatchType};
++    use p4runtime::p4::v1::{FieldMatch, TableEntry};
++    use crate::target::models::Table;
++    use crate::target::schema::TargetConfigSchema;
+     use tonic::Code;
+ 
+     fn empty_service() -> P4RuntimeService {
+@@ -316,6 +353,41 @@ mod tests {
+         }
+     }
+ 
++    fn read_entry(key: [u8; 6]) -> TableEntry {
++        TableEntry {
++            table_id: 34371721,
++            r#match: vec![FieldMatch {
++                field_id: 1,
++                field_match_type: Some(FieldMatchType::Exact(Exact { value: key.to_vec() })),
++            }],
++            ..Default::default()
++        }
++    }
++
++    fn read_tables() -> HashMap<u32, tokio::sync::RwLock<Table>> {
++        let p4info = crate::target::p4info::load_json(std::env::var("VNP4_P4INFO_JSON").expect("VNP4_P4INFO_JSON")).unwrap();
++        let mut target = TargetConfigSchema::load_json(std::env::var("VNP4_TARGET_CONFIG_JSON").expect("VNP4_TARGET_CONFIG_JSON")).unwrap();
++        crate::target::p4info::align_target_config(&mut target, &p4info).unwrap();
++        let schema = target.table_list.remove(&34371721).unwrap();
++        let entries = [
++            read_entry([2, 0, 0, 0, 2, 1]),
++            read_entry([2, 0, 0, 0, 2, 2]),
++        ]
++        .into_iter()
++        .map(|entry| {
++            let FieldMatchType::Exact(exact) = entry.r#match[0].field_match_type.as_ref().unwrap() else { unreachable!() };
++            (exact.value.clone(), entry)
++        })
++        .collect();
++        HashMap::from([(34371721, tokio::sync::RwLock::new(Table::for_read_test(schema, entries)))])
++    }
++
++    fn table_entity(table_entry: TableEntry) -> Entity {
++        Entity {
++            entity: Some(p4runtime::p4::v1::entity::Entity::TableEntry(table_entry)),
++        }
++    }
++
+     #[test]
+     fn get_pipeline_preserves_loaded_p4info() {
+         let path = std::env::var("VNP4_P4INFO_JSON").expect("VNP4_P4INFO_JSON");
+@@ -394,10 +466,71 @@ mod tests {
+         assert_eq!(table_error_status(TableError::NotFoundKey).code(), Code::NotFound);
+         assert_eq!(table_error_status(TableError::ResourceExhausted).code(), Code::ResourceExhausted);
+         assert_eq!(table_error_status(TableError::InvalidArgument("bad field".into())).code(), Code::InvalidArgument);
++        assert_eq!(table_error_status(TableError::Unimplemented("unsupported filter".into())).code(), Code::Unimplemented);
+         assert_eq!(table_error_status(TableError::Driver { name: "full".into(), code: CAM_FULL }).code(), Code::ResourceExhausted);
+         assert_eq!(table_error_status(TableError::Driver { name: "duplicate".into(), code: CAM_DUPLICATE }).code(), Code::AlreadyExists);
+         assert_eq!(table_error_status(TableError::Driver { name: "missing".into(), code: CAM_KEY_NOT_FOUND }).code(), Code::NotFound);
+         assert_eq!(table_error_status(TableError::Driver { name: "invalid".into(), code: INVALID_ACTION_ID }).code(), Code::InvalidArgument);
+         assert_eq!(table_error_status(TableError::Driver { name: "unexpected".into(), code: 4 }).code(), Code::Internal);
+     }
++
++    #[tokio::test]
++    async fn table_id_and_wildcard_reads_return_all_entries() {
++        let tables = read_tables();
++        let selected = read_table_entities(&tables, TableEntry { table_id: 34371721, ..Default::default() }).await.unwrap();
++        assert_eq!(selected.len(), 2);
++        let wildcard = read_table_entities(&tables, TableEntry::default()).await.unwrap();
++        assert_eq!(wildcard.len(), 2);
++    }
++
++    #[tokio::test]
++    async fn unknown_table_and_wildcard_with_match_are_rejected() {
++        let tables = read_tables();
++        let status = read_table_entities(&tables, TableEntry { table_id: 99, ..Default::default() }).await.unwrap_err();
++        assert_eq!(status.code(), Code::NotFound);
++        let mut invalid = read_entry([2, 0, 0, 0, 2, 1]);
++        invalid.table_id = 0;
++        let status = read_table_entities(&tables, invalid).await.unwrap_err();
++        assert_eq!(status.code(), Code::InvalidArgument);
++    }
++
++    #[tokio::test]
++    async fn multiple_read_entities_are_processed_in_request_order() {
++        let tables = read_tables();
++        let result = read_entity_batch(
++            &tables,
++            vec![
++                table_entity(read_entry([2, 0, 0, 0, 2, 2])),
++                table_entity(read_entry([2, 0, 0, 0, 2, 1])),
++            ],
++        )
++        .await
++        .unwrap();
++        assert_eq!(result.len(), 2);
++        let keys: Vec<Vec<u8>> = result
++            .into_iter()
++            .map(|entity| {
++                let p4runtime::p4::v1::entity::Entity::TableEntry(entry) = entity.entity.unwrap() else { unreachable!() };
++                let FieldMatchType::Exact(exact) = entry.r#match[0].field_match_type.as_ref().unwrap() else { unreachable!() };
++                exact.value.clone()
++            })
++            .collect();
++        assert_eq!(keys, vec![vec![2, 0, 0, 0, 2, 2], vec![2, 0, 0, 0, 2, 1]]);
++    }
++
++    #[tokio::test]
++    async fn missing_and_unsupported_read_entities_are_rejected() {
++        let tables = read_tables();
++        let status = read_entity_batch(&tables, vec![Entity::default()]).await.unwrap_err();
++        assert_eq!(status.code(), Code::InvalidArgument);
++        let status = read_entity_batch(
++            &tables,
++            vec![Entity {
++                entity: Some(p4runtime::p4::v1::entity::Entity::CounterEntry(Default::default())),
++            }],
++        )
++        .await
++        .unwrap_err();
++        assert_eq!(status.code(), Code::Unimplemented);
++    }
+ }
+diff --git a/src/target/models/error.rs b/src/target/models/error.rs
+index be70fe9..5509ab6 100644
+--- a/src/target/models/error.rs
++++ b/src/target/models/error.rs
+@@ -20,6 +20,9 @@ pub enum TableError {
+ 
+     #[error("Invalid argument: {0}")]
+     InvalidArgument(String),
++
++    #[error("Unimplemented: {0}")]
++    Unimplemented(String),
+ }
+ 
+ #[derive(Debug, Error)]
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+index 34d3c8b..c11de50 100644
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -10,8 +10,10 @@ use crate::target::driver::XilVitisNetP4TargetGetTableByName;
+ use crate::target::schema::TargetTableConfigSchema;
+ use crate::utils::driver::code_to_name;
+ use p4runtime::p4::v1::TableEntry;
++use p4runtime::p4::v1::FieldMatch;
+ use p4runtime::p4::v1::update::Type as UpdateType;
+ use std::collections::HashMap;
++use std::collections::HashSet;
+ use std::os::raw::c_char;
+ use std::ptr::null_mut;
+ use std::sync::Arc;
+@@ -105,6 +107,39 @@ impl Table {
+         Ok(())
+     }
+ 
++    #[allow(deprecated)]
++    pub fn read_filtered(&self, filter: &TableEntry) -> Result<Vec<TableEntry>, TableError> {
++        if filter.table_id != 0 && filter.table_id != self.schema.id {
++            return Err(TableError::InvalidArgument(format!("filter table ID {} does not match table {}", filter.table_id, self.schema.id)));
++        }
++        if filter.priority != 0 {
++            return Err(TableError::InvalidArgument("priority filter is not valid for the Exact TinyBCAM table".into()));
++        }
++        if filter.is_default_action {
++            return Err(TableError::Unimplemented("default entry reads are not supported".into()));
++        }
++        if filter.action.is_some() {
++            return Err(TableError::Unimplemented("action filters are not supported".into()));
++        }
++        if filter.controller_metadata != 0 || !filter.metadata.is_empty() {
++            return Err(TableError::Unimplemented("metadata filters are not supported".into()));
++        }
++        if filter.meter_config.is_some() || filter.counter_data.is_some() || filter.meter_counter_data.is_some() {
++            return Err(TableError::Unimplemented("direct resource reads are not supported".into()));
++        }
++        if filter.idle_timeout_ns != 0 || filter.time_since_last_hit.is_some() {
++            return Err(TableError::Unimplemented("idle timeout reads are not supported".into()));
++        }
++        if filter.is_const {
++            return Err(TableError::InvalidArgument("is_const is response-only and cannot be used as a filter".into()));
++        }
++
++        match self.exact_key(&filter.r#match)? {
++            None => Ok(self.entries.values().cloned().collect()),
++            Some(key) => Ok(self.entries.get(&key).cloned().into_iter().collect()),
++        }
++    }
++
+     pub fn insert(&mut self, entry: TableEntry) -> Result<(), TableError> {
+         let prepared = self.prepare_entry(&entry)?;
+         if self.entries.contains_key(&prepared.key) {
+@@ -148,26 +183,8 @@ impl Table {
+         if entry.priority != 0 {
+             return Err(TableError::InvalidArgument("priority must be zero for the Exact TinyBCAM table".into()));
+         }
+-        let field_match = match entry.r#match.as_slice() {
+-            [field_match] => field_match,
+-            _ => return Err(TableError::InvalidArgument("exactly one match field is required".into())),
+-        };
+-
+-        let field_match_exact = match &field_match.field_match_type {
+-            Some(p4runtime::p4::v1::field_match::FieldMatchType::Exact(field_match_exact)) => field_match_exact,
+-            _ => return Err(TableError::InvalidArgument("only Exact match is supported".into())),
+-        };
+-
+-        let field_schema = self.schema.match_field_list.get(&field_match.field_id)
+-            .ok_or_else(|| TableError::InvalidArgument(format!("unknown match field ID {}", field_match.field_id)))?;
+-        let key_bytes = u32::try_from(field_schema.bitwidth).map_err(|_| TableError::InvalidArgument("negative match field width".into()))?.div_ceil(8) as usize;
+-        if field_match_exact.value.len() != key_bytes {
+-            return Err(TableError::InvalidArgument(format!("key length {} does not match {} bits", field_match_exact.value.len(), field_schema.bitwidth)));
+-        }
+-        let unused_bits = key_bytes as i32 * 8 - field_schema.bitwidth;
+-        if unused_bits != 0 && field_match_exact.value[0] >> (8 - unused_bits) != 0 {
+-            return Err(TableError::InvalidArgument(format!("key exceeds {} bits", field_schema.bitwidth)));
+-        }
++        let key = self.exact_key(&entry.r#match)?
++            .ok_or_else(|| TableError::InvalidArgument("exactly one match field is required".into()))?;
+ 
+         let table_action = match &entry.action {
+             Some(table_action) => table_action,
+@@ -198,44 +215,73 @@ impl Table {
+ 
+         let action_id = self.driver.action_id(self.table_context_ptr.unwrap(), action_schema.name_string.as_ptr() as *mut c_char)
+             .map_err(|code| TableError::Driver { name: code_to_name(code), code })?;
+-        Ok(PreparedEntry { key: field_match_exact.value.clone(), action_id, action_parameter: action_param })
++        Ok(PreparedEntry { key, action_id, action_parameter: action_param })
+     }
+ 
+-    pub fn delete(&mut self, entry: TableEntry) -> Result<(), TableError> {
+-        if entry.priority != 0 {
+-            return Err(TableError::InvalidArgument("priority must be zero for the Exact TinyBCAM table".into()));
++    fn exact_key(&self, matches: &[FieldMatch]) -> Result<Option<Vec<u8>>, TableError> {
++        if matches.is_empty() {
++            return Ok(None);
+         }
+-        let field_match = match entry.r#match.as_slice() {
++        let mut field_ids = HashSet::new();
++        for field_match in matches {
++            if !field_ids.insert(field_match.field_id) {
++                return Err(TableError::InvalidArgument(format!("duplicate match field ID {}", field_match.field_id)));
++            }
++        }
++        let field_match = match matches {
+             [field_match] => field_match,
+-            _ => return Err(TableError::InvalidArgument("exactly one match field is required".into())),
++            _ => return Err(TableError::InvalidArgument("exactly one match field is supported".into())),
+         };
+-
+         let field_match_exact = match &field_match.field_match_type {
+             Some(p4runtime::p4::v1::field_match::FieldMatchType::Exact(field_match_exact)) => field_match_exact,
+             _ => return Err(TableError::InvalidArgument("only Exact match is supported".into())),
+         };
+-
+         let field_schema = self.schema.match_field_list.get(&field_match.field_id)
+             .ok_or_else(|| TableError::InvalidArgument(format!("unknown match field ID {}", field_match.field_id)))?;
+-        let key_bytes = u32::try_from(field_schema.bitwidth).map_err(|_| TableError::InvalidArgument("negative match field width".into()))?.div_ceil(8) as usize;
++        let key_bytes = u32::try_from(field_schema.bitwidth)
++            .map_err(|_| TableError::InvalidArgument("negative match field width".into()))?
++            .div_ceil(8) as usize;
+         if field_match_exact.value.len() != key_bytes {
+             return Err(TableError::InvalidArgument(format!("key length {} does not match {} bits", field_match_exact.value.len(), field_schema.bitwidth)));
+         }
++        let unused_bits = key_bytes as i32 * 8 - field_schema.bitwidth;
++        if unused_bits != 0 && field_match_exact.value[0] >> (8 - unused_bits) != 0 {
++            return Err(TableError::InvalidArgument(format!("key exceeds {} bits", field_schema.bitwidth)));
++        }
++        Ok(Some(field_match_exact.value.clone()))
++    }
++
++    pub fn delete(&mut self, entry: TableEntry) -> Result<(), TableError> {
++        if entry.priority != 0 {
++            return Err(TableError::InvalidArgument("priority must be zero for the Exact TinyBCAM table".into()));
++        }
++        let key = self.exact_key(&entry.r#match)?
++            .ok_or_else(|| TableError::InvalidArgument("exactly one match field is required".into()))?;
+ 
+-        if !self.entries.contains_key(&field_match_exact.value) {
++        if !self.entries.contains_key(&key) {
+             return Err(TableError::NotFoundKey);
+         }
+ 
+-        let code = self.driver.delete(self.table_context_ptr.unwrap(), field_match_exact.value.as_ptr() as *mut u8);
++        let code = self.driver.delete(self.table_context_ptr.unwrap(), key.as_ptr() as *mut u8);
+ 
+         if code != XIL_VITIS_NET_P4_SUCCESS {
+             return Err(TableError::Driver { name: code_to_name(code), code: code });
+         }
+ 
+-        self.entries.remove(&field_match_exact.value);
++        self.entries.remove(&key);
+ 
+         Ok(())
+     }
++
++    #[cfg(test)]
++    pub(crate) fn for_read_test(schema: TargetTableConfigSchema, entries: HashMap<Vec<u8>, TableEntry>) -> Self {
++        Self {
++            schema,
++            table_context_ptr: Some(std::ptr::dangling_mut::<XilVitisNetP4TableCtx>()),
++            entries,
++            driver: Arc::new(Vnp4TableDriver),
++        }
++    }
+ }
+ 
+ unsafe impl Send for Table {}
+@@ -356,7 +402,10 @@ mod tests {
+         let key = [2, 0, 0, 0, 2, 1];
+         table.apply(entry(key, &[1]), UpdateType::Insert).unwrap();
+         table.apply(entry(key, &[2]), UpdateType::Modify).unwrap();
+-        assert_eq!(port_value(table.entries.get(key.as_slice()).unwrap()), &[2]);
++        let filter = TableEntry { table_id: 34371721, r#match: entry(key, &[0]).r#match, ..Default::default() };
++        let result = table.read_filtered(&filter).unwrap();
++        assert_eq!(result.len(), 1);
++        assert_eq!(port_value(&result[0]), &[2]);
+         let state = driver.0.lock().unwrap();
+         assert_eq!((state.inserts, state.updates), (1, 1));
+     }
+@@ -439,7 +488,8 @@ mod tests {
+         table.insert(entry(key, &[1])).unwrap();
+         assert_eq!(table.entries.len(), 1);
+         table.delete(entry(key, &[1])).unwrap();
+-        assert!(table.entries.is_empty());
++        let filter = TableEntry { table_id: 34371721, r#match: entry(key, &[0]).r#match, ..Default::default() };
++        assert!(table.read_filtered(&filter).unwrap().is_empty());
+         let state = driver.0.lock().unwrap();
+         assert_eq!((state.inserts, state.deletes), (1, 1));
+     }
+@@ -452,4 +502,66 @@ mod tests {
+         assert!(matches!(table.insert(entry([2, 0, 0, 0, 2, 2], &[1])), Err(TableError::ResourceExhausted)));
+         assert_eq!(driver.0.lock().unwrap().inserts, 1);
+     }
++
++    #[test]
++    fn empty_match_reads_all_entries_and_exact_match_reads_one() {
++        let (mut table, _) = test_table();
++        let key1 = [2, 0, 0, 0, 2, 1];
++        let key2 = [2, 0, 0, 0, 2, 2];
++        table.insert(entry(key1, &[1])).unwrap();
++        table.insert(entry(key2, &[2])).unwrap();
++        let all = table.read_filtered(&TableEntry { table_id: 34371721, ..Default::default() }).unwrap();
++        assert_eq!(all.len(), 2);
++        let filter = TableEntry { table_id: 34371721, r#match: entry(key2, &[0]).r#match, ..Default::default() };
++        let selected = table.read_filtered(&filter).unwrap();
++        assert_eq!(selected.len(), 1);
++        assert_eq!(port_value(&selected[0]), &[2]);
++    }
++
++    #[test]
++    fn missing_exact_key_returns_empty_result() {
++        let (mut table, _) = test_table();
++        table.insert(entry([2, 0, 0, 0, 2, 1], &[1])).unwrap();
++        let filter = TableEntry { table_id: 34371721, r#match: entry([2, 0, 0, 0, 2, 9], &[0]).r#match, ..Default::default() };
++        assert!(table.read_filtered(&filter).unwrap().is_empty());
++    }
++
++    #[test]
++    fn malformed_match_filters_are_rejected() {
++        let (table, _) = test_table();
++        let mut bad = TableEntry { table_id: 34371721, r#match: entry([2, 0, 0, 0, 2, 1], &[0]).r#match, ..Default::default() };
++        bad.r#match[0].field_id = 99;
++        assert!(matches!(table.read_filtered(&bad), Err(TableError::InvalidArgument(_))));
++
++        let mut duplicate = entry([2, 0, 0, 0, 2, 1], &[0]).r#match;
++        duplicate.push(duplicate[0].clone());
++        let bad = TableEntry { table_id: 34371721, r#match: duplicate, ..Default::default() };
++        assert!(matches!(table.read_filtered(&bad), Err(TableError::InvalidArgument(message)) if message.contains("duplicate")));
++
++        let mut bad_width = entry([2, 0, 0, 0, 2, 1], &[0]).r#match;
++        if let FieldMatchType::Exact(exact) = bad_width[0].field_match_type.as_mut().unwrap() { exact.value.pop(); }
++        let bad = TableEntry { table_id: 34371721, r#match: bad_width, ..Default::default() };
++        assert!(matches!(table.read_filtered(&bad), Err(TableError::InvalidArgument(_))));
++
++        let bad = TableEntry {
++            table_id: 34371721,
++            r#match: vec![FieldMatch {
++                field_id: 1,
++                field_match_type: Some(FieldMatchType::Lpm(p4runtime::p4::v1::field_match::Lpm { value: vec![2, 0, 0, 0, 2, 1], prefix_len: 48 })),
++            }],
++            ..Default::default()
++        };
++        assert!(matches!(table.read_filtered(&bad), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn unsupported_priority_default_and_action_filters_are_not_ignored() {
++        let (table, _) = test_table();
++        let priority = TableEntry { table_id: 34371721, priority: 1, ..Default::default() };
++        assert!(matches!(table.read_filtered(&priority), Err(TableError::InvalidArgument(_))));
++        let default_entry = TableEntry { table_id: 34371721, is_default_action: true, ..Default::default() };
++        assert!(matches!(table.read_filtered(&default_entry), Err(TableError::Unimplemented(_))));
++        let action = TableEntry { table_id: 34371721, action: entry([2, 0, 0, 0, 2, 1], &[1]).action, ..Default::default() };
++        assert!(matches!(table.read_filtered(&action), Err(TableError::Unimplemented(_))));
++    }
+ }
+

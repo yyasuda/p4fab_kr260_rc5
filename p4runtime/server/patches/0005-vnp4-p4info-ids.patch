@@ -1,0 +1,330 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index eb02042..fd2a45a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,6 +12,7 @@ pub mod server {
+ pub mod target {
+     pub mod driver;
+     pub mod error;
++    pub mod p4info;
+     pub mod process;
+     pub mod program {
+         pub mod action;
+diff --git a/src/server/config.rs b/src/server/config.rs
+index dfd5f0b..cecab4e 100644
+--- a/src/server/config.rs
++++ b/src/server/config.rs
+@@ -29,6 +29,9 @@ pub struct DeviceConfig {
+ 
+     #[serde(rename = "targetConfig")]
+     pub target_config: PathBuf,
++
++    #[serde(rename = "p4Info")]
++    pub p4_info: PathBuf,
+ }
+ 
+ impl Config {
+diff --git a/src/target/models/device.rs b/src/target/models/device.rs
+index 2689d98..0b62fa3 100644
+--- a/src/target/models/device.rs
++++ b/src/target/models/device.rs
+@@ -28,6 +28,7 @@ pub struct Device {
+     pub target_schema: TargetConfigSchema,
+     pub target_config: XilVitisNetP4TargetConfig,
+     pub target_context: XilVitisNetP4TargetCtx,
++    pub p4_info: P4Info,
+     pub subscribers: RwLock<Subscribers>,
+ }
+ 
+@@ -42,6 +43,8 @@ impl Device {
+             DebugFlags: 0,
+         };
+         let mut target_schema = TargetConfigSchema::load_json(config.target_config)?;
++        let p4_info = crate::target::p4info::load_json(config.p4_info)?;
++        crate::target::p4info::align_target_config(&mut target_schema, &p4_info)?;
+         let mut target_config = target_schema.to_driver_config();
+         let mut target_context = XilVitisNetP4TargetCtx::default();
+         let code = unsafe {
+@@ -69,13 +72,14 @@ impl Device {
+             target_schema: target_schema,
+             target_config: target_config,
+             target_context: target_context,
++            p4_info: p4_info,
+             tables: Arc::new(tables),
+             subscribers: RwLock::new(Subscribers::new(config.id)),
+         })
+     }
+ 
+     pub fn as_p4info(&self) -> P4Info {
+-        self.target_schema.as_p4info()
++        self.p4_info.clone()
+     }
+ 
+     pub fn close(&mut self) -> Result<(), DeviceError> {
+diff --git a/src/target/models/error.rs b/src/target/models/error.rs
+index f09498f..5c155a2 100644
+--- a/src/target/models/error.rs
++++ b/src/target/models/error.rs
+@@ -27,6 +27,9 @@ pub enum DeviceError {
+     #[error("Failed to json")]
+     Json(#[from] crate::utils::serde::JsonError),
+ 
++    #[error("Failed to load or align P4Info: {0}")]
++    P4Info(#[from] crate::target::p4info::P4InfoError),
++
+     #[error("Failed to json")]
+     Table(#[from] TableError),
+ }
+diff --git a/src/target/models/table.rs b/src/target/models/table.rs
+index fe6c80b..b0af888 100644
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -56,6 +56,10 @@ impl Table {
+             _ => return Err(TableError::NotSupported),
+         };
+ 
++        if !self.schema.match_field_list.contains_key(&field_match.field_id) {
++            return Err(TableError::NotSupported);
++        }
++
+         let table_action = match &entry.action {
+             Some(table_action) => table_action,
+             _ => return Err(TableError::NotSupported),
+@@ -76,6 +80,10 @@ impl Table {
+             _ => return Err(TableError::NotFoundAction),
+         };
+ 
++        if !action_schema.param_list.contains_key(&param.param_id) {
++            return Err(TableError::NotSupported);
++        }
++
+         let mut action_id: u32 = 0;
+ 
+         let code = unsafe { XilVitisNetP4TableGetActionId(self.table_context_ptr.unwrap(), action_schema.name_string.as_ptr() as *mut c_char, &mut action_id as *mut u32) };
+@@ -114,6 +122,10 @@ impl Table {
+             _ => return Err(TableError::NotSupported),
+         };
+ 
++        if !self.schema.match_field_list.contains_key(&field_match.field_id) {
++            return Err(TableError::NotSupported);
++        }
++
+         if !self.entries.contains_key(&field_match_exact.value) {
+             return Err(TableError::NotFoundKey);
+         }
+diff --git a/src/target/p4info.rs b/src/target/p4info.rs
+new file mode 100644
+index 0000000..15aacf8
+--- /dev/null
++++ b/src/target/p4info.rs
+@@ -0,0 +1,210 @@
++use crate::target::program::MatchType;
++use crate::target::schema::TargetConfigSchema;
++use p4runtime::p4::config::v1::action::Param;
++use p4runtime::p4::config::v1::match_field::{Match, MatchType as P4MatchType};
++use p4runtime::p4::config::v1::{Action, ActionRef, MatchField, P4Info, PkgInfo, Preamble, Table, TableActionCall};
++use serde::Deserialize;
++use std::collections::{HashMap, HashSet};
++use std::fs::File;
++use std::io::BufReader;
++use std::path::{Path, PathBuf};
++use thiserror::Error;
++
++#[derive(Debug, Error)]
++pub enum P4InfoError {
++    #[error("failed to read P4Info '{path}'")]
++    FileRead { path: PathBuf, #[source] source: std::io::Error },
++    #[error("failed to parse VNP4 P4Info JSON")]
++    Json(#[from] serde_json::Error),
++    #[error("invalid P4Info: {0}")]
++    Invalid(String),
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonP4Info {
++    #[serde(rename = "pkgInfo")]
++    pkg_info: Option<JsonPkgInfo>,
++    tables: Vec<JsonTable>,
++    actions: Vec<JsonAction>,
++    #[serde(rename = "typeInfo")]
++    type_info: serde_json::Value,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonPkgInfo { arch: String }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonPreamble { id: u32, name: String, alias: String }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonTable {
++    preamble: JsonPreamble,
++    #[serde(rename = "matchFields")]
++    match_fields: Vec<JsonMatchField>,
++    #[serde(rename = "actionRefs")]
++    action_refs: Vec<JsonActionRef>,
++    #[serde(rename = "initialDefaultAction")]
++    initial_default_action: JsonDefaultAction,
++    size: String,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonMatchField { id: u32, name: String, bitwidth: i32, #[serde(rename = "matchType")] match_type: String }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonActionRef { id: u32 }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonDefaultAction { #[serde(rename = "actionId")] action_id: u32 }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonAction { preamble: JsonPreamble, #[serde(default)] params: Vec<JsonParam> }
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct JsonParam { id: u32, name: String, bitwidth: i32 }
++
++fn preamble(value: JsonPreamble) -> Preamble {
++    Preamble { id: value.id, name: value.name, alias: value.alias, ..Default::default() }
++}
++
++pub fn load_json<P: AsRef<Path>>(path: P) -> Result<P4Info, P4InfoError> {
++    let path = path.as_ref();
++    let file = File::open(path).map_err(|source| P4InfoError::FileRead { path: path.to_path_buf(), source })?;
++    let source: JsonP4Info = serde_json::from_reader(BufReader::new(file))?;
++    if source.type_info != serde_json::json!({}) {
++        return Err(P4InfoError::Invalid("non-empty typeInfo is not supported".into()));
++    }
++    let mut ids = HashSet::new();
++    let tables = source.tables.into_iter().map(|table| {
++        if !ids.insert(table.preamble.id) { return Err(P4InfoError::Invalid(format!("duplicate table ID {}", table.preamble.id))); }
++        let size = table.size.parse::<i64>().map_err(|_| P4InfoError::Invalid(format!("invalid table size {}", table.size)))?;
++        let match_fields = table.match_fields.into_iter().map(|field| {
++            let match_type = match field.match_type.as_str() {
++                "EXACT" => P4MatchType::Exact,
++                _ => return Err(P4InfoError::Invalid(format!("unsupported match type {}", field.match_type))),
++            };
++            Ok(MatchField { id: field.id, name: field.name, bitwidth: field.bitwidth, r#match: Some(Match::MatchType(match_type as i32)), ..Default::default() })
++        }).collect::<Result<Vec<_>, P4InfoError>>()?;
++        Ok(Table {
++            preamble: Some(preamble(table.preamble)), match_fields,
++            action_refs: table.action_refs.into_iter().map(|a| ActionRef { id: a.id, ..Default::default() }).collect(),
++            initial_default_action: Some(TableActionCall { action_id: table.initial_default_action.action_id, arguments: Vec::new() }),
++            size, ..Default::default()
++        })
++    }).collect::<Result<Vec<_>, P4InfoError>>()?;
++    ids.clear();
++    let actions = source.actions.into_iter().map(|action| {
++        if !ids.insert(action.preamble.id) { return Err(P4InfoError::Invalid(format!("duplicate action ID {}", action.preamble.id))); }
++        Ok(Action { preamble: Some(preamble(action.preamble)), params: action.params.into_iter().map(|p| Param { id: p.id, name: p.name, bitwidth: p.bitwidth, ..Default::default() }).collect() })
++    }).collect::<Result<Vec<_>, P4InfoError>>()?;
++    Ok(P4Info { pkg_info: source.pkg_info.map(|p| PkgInfo { arch: p.arch, ..Default::default() }), tables, actions, ..Default::default() })
++}
++
++pub fn align_target_config(target: &mut TargetConfigSchema, p4info: &P4Info) -> Result<(), P4InfoError> {
++    let actions: HashMap<u32, &Action> = p4info.actions.iter().map(|a| Ok((a.preamble.as_ref().ok_or_else(|| P4InfoError::Invalid("action without preamble".into()))?.id, a))).collect::<Result<_, P4InfoError>>()?;
++    let mut aligned_tables = HashMap::new();
++    for (_, mut table) in std::mem::take(&mut target.table_list.0) {
++        let candidates: Vec<&Table> = p4info.tables.iter().filter(|p| p.preamble.as_ref().map(|x| x.name.as_str()) == Some(table.name.as_str())).collect();
++        if candidates.len() != 1 { return Err(P4InfoError::Invalid(format!("table '{}' has {} P4Info matches", table.name, candidates.len()))); }
++        let p4table = candidates[0];
++        if p4table.size != table.config.cam_config.num_entries as i64 { return Err(P4InfoError::Invalid(format!("table '{}' capacity mismatch", table.name))); }
++        let mut fields = HashMap::new();
++        for (_, mut field) in std::mem::take(&mut table.match_field_list.0) {
++            let matches: Vec<&MatchField> = p4table.match_fields.iter().filter(|p| p.name == field.name).collect();
++            if matches.len() != 1 { return Err(P4InfoError::Invalid(format!("match field '{}' has {} P4Info matches", field.name, matches.len()))); }
++            let p4field = matches[0];
++            if p4field.bitwidth != field.bitwidth || p4field.r#match != Some(MatchType::Exact.as_match()) { return Err(P4InfoError::Invalid(format!("match field '{}' schema mismatch", field.name))); }
++            field.id = p4field.id;
++            if fields.insert(field.id, field).is_some() { return Err(P4InfoError::Invalid("duplicate aligned match field ID".into())); }
++        }
++        table.match_field_list.0 = fields;
++        let prefix = table.name.rsplit_once('.').map(|(p, _)| p).ok_or_else(|| P4InfoError::Invalid(format!("table '{}' is not fully qualified", table.name)))?;
++        let refs: HashSet<u32> = p4table.action_refs.iter().map(|r| r.id).collect();
++        let old_default = table.default_action_id;
++        let mut new_default = None;
++        let mut action_list = HashMap::new();
++        for (old_id, mut action) in std::mem::take(&mut table.config.action_list) {
++            let short = action.name_string.to_str().map_err(|_| P4InfoError::Invalid("non-UTF8 action name".into()))?;
++            let full = format!("{}.{}", prefix, short);
++            let matches: Vec<&Action> = actions.values().copied().filter(|a| a.preamble.as_ref().map(|p| p.name.as_str()) == Some(full.as_str()) && refs.contains(&a.preamble.as_ref().unwrap().id)).collect();
++            if matches.len() != 1 { return Err(P4InfoError::Invalid(format!("action '{}' has {} P4Info matches", full, matches.len()))); }
++            let p4action = matches[0];
++            let action_id = p4action.preamble.as_ref().unwrap().id;
++            let mut params = HashMap::new();
++            for (_, mut param) in std::mem::take(&mut action.param_list) {
++                let name = param.name_string.to_str().map_err(|_| P4InfoError::Invalid("non-UTF8 parameter name".into()))?;
++                let matches: Vec<&Param> = p4action.params.iter().filter(|p| p.name == name).collect();
++                if matches.len() != 1 { return Err(P4InfoError::Invalid(format!("parameter '{}.{}' has {} P4Info matches", full, name, matches.len()))); }
++                let p4param = matches[0];
++                if p4param.bitwidth != param.value as i32 { return Err(P4InfoError::Invalid(format!("parameter '{}.{}' width mismatch", full, name))); }
++                param.id = p4param.id;
++                if params.insert(param.id, param).is_some() { return Err(P4InfoError::Invalid("duplicate aligned parameter ID".into())); }
++            }
++            if params.len() != p4action.params.len() { return Err(P4InfoError::Invalid(format!("action '{}' parameter count mismatch", full))); }
++            action.param_list = params;
++            action.id = action_id;
++            if old_id == old_default { new_default = Some(action_id); }
++            if action_list.insert(action_id, action).is_some() { return Err(P4InfoError::Invalid("duplicate aligned action ID".into())); }
++        }
++        if action_list.len() != refs.len() { return Err(P4InfoError::Invalid(format!("table '{}' action count mismatch", table.name))); }
++        table.config.action_list = action_list;
++        table.default_action_id = new_default.ok_or_else(|| P4InfoError::Invalid(format!("table '{}' default action not found", table.name)))?;
++        if table.default_action_id != p4table.initial_default_action.as_ref().map(|a| a.action_id).unwrap_or(0) { return Err(P4InfoError::Invalid(format!("table '{}' default action mismatch", table.name))); }
++        table.id = p4table.preamble.as_ref().unwrap().id;
++        if aligned_tables.insert(table.id, table).is_some() { return Err(P4InfoError::Invalid("duplicate aligned table ID".into())); }
++    }
++    if aligned_tables.len() != p4info.tables.len() { return Err(P4InfoError::Invalid("table count mismatch".into())); }
++    target.table_list.0 = aligned_tables;
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::env;
++
++    fn actual() -> (P4Info, TargetConfigSchema) {
++        let p4 = load_json(env::var("VNP4_P4INFO_JSON").expect("VNP4_P4INFO_JSON")).unwrap();
++        let target = TargetConfigSchema::load_json(env::var("VNP4_TARGET_CONFIG_JSON").expect("VNP4_TARGET_CONFIG_JSON")).unwrap();
++        (p4, target)
++    }
++
++    #[test]
++    fn actual_vnp4_ids_align() {
++        let (p4, mut target) = actual();
++        align_target_config(&mut target, &p4).unwrap();
++        let table = target.table_list.get(&34371721).unwrap();
++        assert!(table.match_field_list.contains_key(&1));
++        assert!(table.config.action_list.contains_key(&19714404));
++        assert!(table.config.action_list.contains_key(&26942823));
++        assert!(table.config.action_list[&19714404].param_list.contains_key(&1));
++        assert!(!target.table_list.contains_key(&1));
++        assert!(!table.config.action_list.contains_key(&0));
++    }
++
++    #[test]
++    fn unknown_and_ambiguous_schema_are_rejected() {
++        let (mut p4, mut target) = actual();
++        p4.tables[0].preamble.as_mut().unwrap().name.push_str(".unknown");
++        assert!(align_target_config(&mut target, &p4).is_err());
++        let (mut p4, mut target) = actual();
++        p4.tables.push(p4.tables[0].clone());
++        assert!(align_target_config(&mut target, &p4).is_err());
++    }
++
++    #[test]
++    fn schema_width_mismatch_is_rejected() {
++        let (mut p4, mut target) = actual();
++        p4.tables[0].match_fields[0].bitwidth += 1;
++        assert!(align_target_config(&mut target, &p4).is_err());
++    }
++}

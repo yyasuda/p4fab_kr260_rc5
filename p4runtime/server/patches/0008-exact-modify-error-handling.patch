@@ -1,0 +1,561 @@
+--- a/src/server/service.rs
++++ b/src/server/service.rs
+@@ -2,6 +2,17 @@
+ use crate::server::connection::Connection;
+ use crate::server::subscriber::Subscriber;
+ use crate::target::models::Device;
++use crate::target::models::TableError;
++use crate::target::driver::{
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_CAM_ERR_DUPLICATE_FOUND as CAM_DUPLICATE,
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_CAM_ERR_FULL as CAM_FULL,
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_CAM_ERR_INVALID_ARG as CAM_INVALID_ARG,
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_CAM_ERR_INVALID_KEY as CAM_INVALID_KEY,
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_CAM_ERR_KEY_NOT_FOUND as CAM_KEY_NOT_FOUND,
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_GENERAL_ERR_NULL_PARAM as NULL_PARAM,
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_TABLE_ERR_ACTION_NOT_FOUND as ACTION_NOT_FOUND,
++    XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_TABLE_ERR_INVALID_ACTION_ID as INVALID_ACTION_ID,
++};
+ use p4runtime::p4::config::v1::P4Info;
+ use p4runtime::p4::v1::CapabilitiesRequest;
+ use p4runtime::p4::v1::CapabilitiesResponse;
+@@ -56,6 +67,25 @@
+     }
+ }
+ 
++fn table_error_status(error: TableError) -> Status {
++    let message = format!("Failed to apply table entry: {}", error);
++    match error {
++        TableError::AlreadyExists => Status::already_exists(message),
++        TableError::NotFoundKey => Status::not_found(message),
++        TableError::ResourceExhausted => Status::resource_exhausted(message),
++        TableError::InvalidArgument(_) | TableError::NotSupported => Status::invalid_argument(message),
++        TableError::Driver { code, .. } if code == CAM_DUPLICATE => Status::already_exists(message),
++        TableError::Driver { code, .. } if code == CAM_KEY_NOT_FOUND => Status::not_found(message),
++        TableError::Driver { code, .. } if code == CAM_FULL => Status::resource_exhausted(message),
++        TableError::Driver { code, .. }
++            if matches!(code, CAM_INVALID_ARG | CAM_INVALID_KEY | NULL_PARAM | INVALID_ACTION_ID | ACTION_NOT_FOUND) =>
++        {
++            Status::invalid_argument(message)
++        }
++        TableError::Driver { .. } => Status::internal(message),
++    }
++}
++
+ impl P4RuntimeService {
+     pub fn new(config: ServerConfig, devices: HashMap<u64, Device>) -> Self {
+         Self {
+@@ -100,7 +130,7 @@
+                             error = %e,
+                             "Failed to apply table entry"
+                         );
+-                        return Err(Status::internal(format!("Failed to apply table entry: {}", e)));
++                        return Err(table_error_status(e));
+                     }
+                 }
+                 _ => {
+@@ -357,4 +387,17 @@
+             .unwrap_err();
+         assert_eq!(status.code(), Code::NotFound);
+     }
++
++    #[test]
++    fn table_errors_map_to_expected_grpc_statuses() {
++        assert_eq!(table_error_status(TableError::AlreadyExists).code(), Code::AlreadyExists);
++        assert_eq!(table_error_status(TableError::NotFoundKey).code(), Code::NotFound);
++        assert_eq!(table_error_status(TableError::ResourceExhausted).code(), Code::ResourceExhausted);
++        assert_eq!(table_error_status(TableError::InvalidArgument("bad field".into())).code(), Code::InvalidArgument);
++        assert_eq!(table_error_status(TableError::Driver { name: "full".into(), code: CAM_FULL }).code(), Code::ResourceExhausted);
++        assert_eq!(table_error_status(TableError::Driver { name: "duplicate".into(), code: CAM_DUPLICATE }).code(), Code::AlreadyExists);
++        assert_eq!(table_error_status(TableError::Driver { name: "missing".into(), code: CAM_KEY_NOT_FOUND }).code(), Code::NotFound);
++        assert_eq!(table_error_status(TableError::Driver { name: "invalid".into(), code: INVALID_ACTION_ID }).code(), Code::InvalidArgument);
++        assert_eq!(table_error_status(TableError::Driver { name: "unexpected".into(), code: 4 }).code(), Code::Internal);
++    }
+ }
+--- a/src/target/models/error.rs
++++ b/src/target/models/error.rs
+@@ -9,14 +9,17 @@
+     #[error("Not supported")]
+     NotSupported,
+ 
+-    #[error("Not found action")]
+-    NotFoundAction,
++    #[error("Entry already exists")]
++    AlreadyExists,
+ 
+     #[error("Not found key")]
+     NotFoundKey,
+ 
+-    #[error("Invalid action parameter: {0}")]
+-    InvalidActionParameter(String),
++    #[error("Table capacity exhausted")]
++    ResourceExhausted,
++
++    #[error("Invalid argument: {0}")]
++    InvalidArgument(String),
+ }
+ 
+ #[derive(Debug, Error)]
+--- a/src/target/models/table.rs
++++ b/src/target/models/table.rs
+@@ -4,6 +4,7 @@
+ use crate::target::driver::XilVitisNetP4TableDelete;
+ use crate::target::driver::XilVitisNetP4TableGetActionId;
+ use crate::target::driver::XilVitisNetP4TableInsert;
++use crate::target::driver::XilVitisNetP4TableUpdate;
+ use crate::target::driver::XilVitisNetP4TargetCtx;
+ use crate::target::driver::XilVitisNetP4TargetGetTableByName;
+ use crate::target::schema::TargetTableConfigSchema;
+@@ -13,31 +14,69 @@
+ use std::collections::HashMap;
+ use std::os::raw::c_char;
+ use std::ptr::null_mut;
++use std::sync::Arc;
+ 
+ fn normalize_action_param(value: &[u8], bitwidth: u32) -> Result<Vec<u8>, TableError> {
+     if bitwidth == 0 {
+-        return Err(TableError::InvalidActionParameter("bitwidth must be non-zero".into()));
++        return Err(TableError::InvalidArgument("action parameter bitwidth must be non-zero".into()));
+     }
+     let required_bytes = bitwidth.div_ceil(8) as usize;
+     if value.is_empty() || value.len() > required_bytes {
+-        return Err(TableError::InvalidActionParameter(format!(
++        return Err(TableError::InvalidArgument(format!(
+             "value length {} does not fit {} bits", value.len(), bitwidth
+         )));
+     }
+     let unused_bits = required_bytes as u32 * 8 - bitwidth;
+     if value.len() == required_bytes && unused_bits != 0 && value[0] >> (8 - unused_bits) != 0 {
+-        return Err(TableError::InvalidActionParameter(format!("value exceeds {} bits", bitwidth)));
++        return Err(TableError::InvalidArgument(format!("action parameter value exceeds {} bits", bitwidth)));
+     }
+     let mut normalized = vec![0; required_bytes];
+     normalized[required_bytes - value.len()..].copy_from_slice(value);
+     Ok(normalized)
+ }
+ 
++trait TableDriver: std::fmt::Debug + Send + Sync {
++    fn action_id(&self, context: *mut XilVitisNetP4TableCtx, name: *mut c_char) -> Result<u32, crate::target::driver::XilVitisNetP4ReturnType>;
++    fn insert(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
++    fn update(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
++    fn delete(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType;
++}
++
++#[derive(Debug)]
++struct Vnp4TableDriver;
++
++impl TableDriver for Vnp4TableDriver {
++    fn action_id(&self, context: *mut XilVitisNetP4TableCtx, name: *mut c_char) -> Result<u32, crate::target::driver::XilVitisNetP4ReturnType> {
++        let mut action_id = 0;
++        let code = unsafe { XilVitisNetP4TableGetActionId(context, name, &mut action_id) };
++        if code == XIL_VITIS_NET_P4_SUCCESS { Ok(action_id) } else { Err(code) }
++    }
++
++    fn insert(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        unsafe { XilVitisNetP4TableInsert(context, key, null_mut(), 0, action_id, parameter) }
++    }
++
++    fn update(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8, action_id: u32, parameter: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        unsafe { XilVitisNetP4TableUpdate(context, key, null_mut(), action_id, parameter) }
++    }
++
++    fn delete(&self, context: *mut XilVitisNetP4TableCtx, key: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++        unsafe { XilVitisNetP4TableDelete(context, key, null_mut()) }
++    }
++}
++
++struct PreparedEntry {
++    key: Vec<u8>,
++    action_id: u32,
++    action_parameter: Vec<u8>,
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Table {
+     pub schema: TargetTableConfigSchema,
+     pub table_context_ptr: Option<*mut XilVitisNetP4TableCtx>,
+     pub entries: HashMap<Vec<u8>, TableEntry>,
++    driver: Arc<dyn TableDriver>,
+ }
+ 
+ impl Table {
+@@ -51,12 +90,14 @@
+             schema: schema,
+             table_context_ptr: Some(table_context_ptr),
+             entries: HashMap::new(),
++            driver: Arc::new(Vnp4TableDriver),
+         })
+     }
+ 
+     pub fn apply(&mut self, entry: TableEntry, update: UpdateType) -> Result<(), TableError> {
+         match update {
+             UpdateType::Insert => self.insert(entry)?,
++            UpdateType::Modify => self.modify(entry)?,
+             UpdateType::Delete => self.delete(entry)?,
+             _ => return Err(TableError::NotSupported),
+         }
+@@ -65,94 +106,127 @@
+     }
+ 
+     pub fn insert(&mut self, entry: TableEntry) -> Result<(), TableError> {
++        let prepared = self.prepare_entry(&entry)?;
++        if self.entries.contains_key(&prepared.key) {
++            return Err(TableError::AlreadyExists);
++        }
++        if self.entries.len() >= self.schema.config.cam_config.num_entries as usize {
++            return Err(TableError::ResourceExhausted);
++        }
++        let code = self.driver.insert(
++            self.table_context_ptr.unwrap(),
++            prepared.key.as_ptr() as *mut u8,
++            prepared.action_id,
++            prepared.action_parameter.as_ptr() as *mut u8,
++        );
++        if code != XIL_VITIS_NET_P4_SUCCESS {
++            return Err(TableError::Driver { name: code_to_name(code), code });
++        }
++        self.entries.insert(prepared.key, entry);
++        Ok(())
++    }
++
++    pub fn modify(&mut self, entry: TableEntry) -> Result<(), TableError> {
++        let prepared = self.prepare_entry(&entry)?;
++        if !self.entries.contains_key(&prepared.key) {
++            return Err(TableError::NotFoundKey);
++        }
++        let code = self.driver.update(
++            self.table_context_ptr.unwrap(),
++            prepared.key.as_ptr() as *mut u8,
++            prepared.action_id,
++            prepared.action_parameter.as_ptr() as *mut u8,
++        );
++        if code != XIL_VITIS_NET_P4_SUCCESS {
++            return Err(TableError::Driver { name: code_to_name(code), code });
++        }
++        self.entries.insert(prepared.key, entry);
++        Ok(())
++    }
++
++    fn prepare_entry(&self, entry: &TableEntry) -> Result<PreparedEntry, TableError> {
++        if entry.priority != 0 {
++            return Err(TableError::InvalidArgument("priority must be zero for the Exact TinyBCAM table".into()));
++        }
+         let field_match = match entry.r#match.as_slice() {
+             [field_match] => field_match,
+-            _ => return Err(TableError::NotSupported),
++            _ => return Err(TableError::InvalidArgument("exactly one match field is required".into())),
+         };
+ 
+         let field_match_exact = match &field_match.field_match_type {
+             Some(p4runtime::p4::v1::field_match::FieldMatchType::Exact(field_match_exact)) => field_match_exact,
+-            _ => return Err(TableError::NotSupported),
++            _ => return Err(TableError::InvalidArgument("only Exact match is supported".into())),
+         };
+ 
+-        if !self.schema.match_field_list.contains_key(&field_match.field_id) {
+-            return Err(TableError::NotSupported);
++        let field_schema = self.schema.match_field_list.get(&field_match.field_id)
++            .ok_or_else(|| TableError::InvalidArgument(format!("unknown match field ID {}", field_match.field_id)))?;
++        let key_bytes = u32::try_from(field_schema.bitwidth).map_err(|_| TableError::InvalidArgument("negative match field width".into()))?.div_ceil(8) as usize;
++        if field_match_exact.value.len() != key_bytes {
++            return Err(TableError::InvalidArgument(format!("key length {} does not match {} bits", field_match_exact.value.len(), field_schema.bitwidth)));
++        }
++        let unused_bits = key_bytes as i32 * 8 - field_schema.bitwidth;
++        if unused_bits != 0 && field_match_exact.value[0] >> (8 - unused_bits) != 0 {
++            return Err(TableError::InvalidArgument(format!("key exceeds {} bits", field_schema.bitwidth)));
+         }
+ 
+         let table_action = match &entry.action {
+             Some(table_action) => table_action,
+-            _ => return Err(TableError::NotSupported),
++            _ => return Err(TableError::InvalidArgument("an action is required".into())),
+         };
+ 
+         let action = match &table_action.r#type {
+             Some(p4runtime::p4::v1::table_action::Type::Action(action)) => action,
+-            _ => return Err(TableError::NotSupported),
++            _ => return Err(TableError::InvalidArgument("unsupported table action type".into())),
+         };
+ 
+         let param = match action.params.as_slice() {
+             [param] => param,
+-            _ => return Err(TableError::NotSupported),
++            _ => return Err(TableError::InvalidArgument("exactly one action parameter is required".into())),
+         };
+ 
+         let action_schema = match self.schema.config.action_list.get(&action.action_id) {
+             Some(action_schema) => action_schema,
+-            _ => return Err(TableError::NotFoundAction),
++            _ => return Err(TableError::InvalidArgument(format!("unknown action ID {}", action.action_id))),
+         };
+ 
+         if !action_schema.param_list.contains_key(&param.param_id) {
+-            return Err(TableError::NotSupported);
++            return Err(TableError::InvalidArgument(format!("unknown action parameter ID {}", param.param_id)));
+         }
+ 
+         let param_schema = &action_schema.param_list[&param.param_id];
+         let action_param = normalize_action_param(&param.value, param_schema.value)?;
+ 
+-        let mut action_id: u32 = 0;
+-
+-        let code = unsafe { XilVitisNetP4TableGetActionId(self.table_context_ptr.unwrap(), action_schema.name_string.as_ptr() as *mut c_char, &mut action_id as *mut u32) };
+-
+-        if code != XIL_VITIS_NET_P4_SUCCESS {
+-            return Err(TableError::Driver { name: code_to_name(code), code: code });
+-        }
+-
+-        let code = unsafe {
+-            XilVitisNetP4TableInsert(
+-                self.table_context_ptr.unwrap(),
+-                field_match_exact.value.as_ptr() as *mut u8,
+-                null_mut(),
+-                0,
+-                action_id,
+-                action_param.as_ptr() as *mut u8,
+-            )
+-        };
+-
+-        if code != XIL_VITIS_NET_P4_SUCCESS {
+-            return Err(TableError::Driver { name: code_to_name(code), code: code });
+-        }
+-
+-        self.entries.insert(field_match_exact.value.clone(), entry);
+-        Ok(())
++        let action_id = self.driver.action_id(self.table_context_ptr.unwrap(), action_schema.name_string.as_ptr() as *mut c_char)
++            .map_err(|code| TableError::Driver { name: code_to_name(code), code })?;
++        Ok(PreparedEntry { key: field_match_exact.value.clone(), action_id, action_parameter: action_param })
+     }
+ 
+     pub fn delete(&mut self, entry: TableEntry) -> Result<(), TableError> {
++        if entry.priority != 0 {
++            return Err(TableError::InvalidArgument("priority must be zero for the Exact TinyBCAM table".into()));
++        }
+         let field_match = match entry.r#match.as_slice() {
+             [field_match] => field_match,
+-            _ => return Err(TableError::NotSupported),
++            _ => return Err(TableError::InvalidArgument("exactly one match field is required".into())),
+         };
+ 
+         let field_match_exact = match &field_match.field_match_type {
+             Some(p4runtime::p4::v1::field_match::FieldMatchType::Exact(field_match_exact)) => field_match_exact,
+-            _ => return Err(TableError::NotSupported),
++            _ => return Err(TableError::InvalidArgument("only Exact match is supported".into())),
+         };
+ 
+-        if !self.schema.match_field_list.contains_key(&field_match.field_id) {
+-            return Err(TableError::NotSupported);
++        let field_schema = self.schema.match_field_list.get(&field_match.field_id)
++            .ok_or_else(|| TableError::InvalidArgument(format!("unknown match field ID {}", field_match.field_id)))?;
++        let key_bytes = u32::try_from(field_schema.bitwidth).map_err(|_| TableError::InvalidArgument("negative match field width".into()))?.div_ceil(8) as usize;
++        if field_match_exact.value.len() != key_bytes {
++            return Err(TableError::InvalidArgument(format!("key length {} does not match {} bits", field_match_exact.value.len(), field_schema.bitwidth)));
+         }
+ 
+         if !self.entries.contains_key(&field_match_exact.value) {
+             return Err(TableError::NotFoundKey);
+         }
+ 
+-        let code = unsafe { XilVitisNetP4TableDelete(self.table_context_ptr.unwrap(), field_match_exact.value.as_ptr() as *mut u8, null_mut()) };
++        let code = self.driver.delete(self.table_context_ptr.unwrap(), field_match_exact.value.as_ptr() as *mut u8);
+ 
+         if code != XIL_VITIS_NET_P4_SUCCESS {
+             return Err(TableError::Driver { name: code_to_name(code), code: code });
+@@ -169,7 +243,88 @@
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::normalize_action_param;
++    use super::*;
++    use crate::target::driver::XilVitisNetP4ReturnType_XIL_VITIS_NET_P4_CAM_ERR_FULL as CAM_FULL;
++    use crate::target::p4info::{align_target_config, load_json};
++    use crate::target::schema::TargetConfigSchema;
++    use p4runtime::p4::v1::FieldMatch;
++    use p4runtime::p4::v1::TableAction;
++    use p4runtime::p4::v1::action::Param;
++    use p4runtime::p4::v1::field_match::Exact;
++    use p4runtime::p4::v1::field_match::FieldMatchType;
++    use p4runtime::p4::v1::table_action::Type as TableActionType;
++    use std::sync::Mutex;
++
++    #[derive(Debug, Default)]
++    struct MockState {
++        inserts: usize,
++        updates: usize,
++        deletes: usize,
++        update_result: crate::target::driver::XilVitisNetP4ReturnType,
++    }
++
++    #[derive(Debug, Default)]
++    struct MockDriver(Mutex<MockState>);
++
++    impl TableDriver for MockDriver {
++        fn action_id(&self, _: *mut XilVitisNetP4TableCtx, _: *mut c_char) -> Result<u32, crate::target::driver::XilVitisNetP4ReturnType> {
++            Ok(0)
++        }
++
++        fn insert(&self, _: *mut XilVitisNetP4TableCtx, _: *mut u8, _: u32, _: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++            self.0.lock().unwrap().inserts += 1;
++            XIL_VITIS_NET_P4_SUCCESS
++        }
++
++        fn update(&self, _: *mut XilVitisNetP4TableCtx, _: *mut u8, _: u32, _: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++            let mut state = self.0.lock().unwrap();
++            state.updates += 1;
++            state.update_result
++        }
++
++        fn delete(&self, _: *mut XilVitisNetP4TableCtx, _: *mut u8) -> crate::target::driver::XilVitisNetP4ReturnType {
++            self.0.lock().unwrap().deletes += 1;
++            XIL_VITIS_NET_P4_SUCCESS
++        }
++    }
++
++    fn test_table() -> (Table, Arc<MockDriver>) {
++        let p4info = load_json(std::env::var("VNP4_P4INFO_JSON").expect("VNP4_P4INFO_JSON")).unwrap();
++        let mut target = TargetConfigSchema::load_json(std::env::var("VNP4_TARGET_CONFIG_JSON").expect("VNP4_TARGET_CONFIG_JSON")).unwrap();
++        align_target_config(&mut target, &p4info).unwrap();
++        let schema = target.table_list.remove(&34371721).unwrap();
++        let driver = Arc::new(MockDriver::default());
++        let table = Table {
++            schema,
++            table_context_ptr: Some(std::ptr::dangling_mut::<XilVitisNetP4TableCtx>()),
++            entries: HashMap::new(),
++            driver: driver.clone(),
++        };
++        (table, driver)
++    }
++
++    fn entry(key: [u8; 6], port: &[u8]) -> TableEntry {
++        TableEntry {
++            table_id: 34371721,
++            r#match: vec![FieldMatch {
++                field_id: 1,
++                field_match_type: Some(FieldMatchType::Exact(Exact { value: key.to_vec() })),
++            }],
++            action: Some(TableAction {
++                r#type: Some(TableActionType::Action(p4runtime::p4::v1::Action {
++                    action_id: 19714404,
++                    params: vec![Param { param_id: 1, value: port.to_vec() }],
++                })),
++            }),
++            priority: 0,
++            ..Default::default()
++        }
++    }
++
++    fn port_value(entry: &TableEntry) -> &[u8] {
++        let TableActionType::Action(action) = entry.action.as_ref().unwrap().r#type.as_ref().unwrap() else { panic!("action") };
++        &action.params[0].value
++    }
+ 
+     #[test]
+     fn normalizes_nine_bit_values_to_big_endian_driver_width() {
+@@ -194,4 +349,107 @@
+         assert_eq!(response(2, 0), 0x004);
+         assert_eq!(response(0, 1), 0x001);
+     }
++
++    #[test]
++    fn insert_modify_read_updates_entry_after_driver_success() {
++        let (mut table, driver) = test_table();
++        let key = [2, 0, 0, 0, 2, 1];
++        table.apply(entry(key, &[1]), UpdateType::Insert).unwrap();
++        table.apply(entry(key, &[2]), UpdateType::Modify).unwrap();
++        assert_eq!(port_value(table.entries.get(key.as_slice()).unwrap()), &[2]);
++        let state = driver.0.lock().unwrap();
++        assert_eq!((state.inserts, state.updates), (1, 1));
++    }
++
++    #[test]
++    fn consecutive_modify_replaces_the_same_entry() {
++        let (mut table, driver) = test_table();
++        let key = [2, 0, 0, 0, 2, 1];
++        table.insert(entry(key, &[1])).unwrap();
++        table.modify(entry(key, &[2])).unwrap();
++        table.modify(entry(key, &[3])).unwrap();
++        assert_eq!(table.entries.len(), 1);
++        assert_eq!(port_value(table.entries.get(key.as_slice()).unwrap()), &[3]);
++        assert_eq!(driver.0.lock().unwrap().updates, 2);
++    }
++
++    #[test]
++    fn modify_missing_key_is_not_found_without_driver_call() {
++        let (mut table, driver) = test_table();
++        assert!(matches!(table.modify(entry([2, 0, 0, 0, 2, 1], &[1])), Err(TableError::NotFoundKey)));
++        assert_eq!(driver.0.lock().unwrap().updates, 0);
++    }
++
++    #[test]
++    fn duplicate_insert_is_rejected_without_driver_call() {
++        let (mut table, driver) = test_table();
++        let key = [2, 0, 0, 0, 2, 1];
++        table.insert(entry(key, &[1])).unwrap();
++        assert!(matches!(table.insert(entry(key, &[2])), Err(TableError::AlreadyExists)));
++        assert_eq!(driver.0.lock().unwrap().inserts, 1);
++    }
++
++    #[test]
++    fn delete_missing_key_is_not_found_without_driver_call() {
++        let (mut table, driver) = test_table();
++        assert!(matches!(table.delete(entry([2, 0, 0, 0, 2, 1], &[1])), Err(TableError::NotFoundKey)));
++        assert_eq!(driver.0.lock().unwrap().deletes, 0);
++    }
++
++    #[test]
++    fn invalid_field_action_and_parameter_ids_are_rejected() {
++        let (mut table, _) = test_table();
++        let mut bad = entry([2, 0, 0, 0, 2, 1], &[1]);
++        bad.r#match[0].field_id = 99;
++        assert!(matches!(table.insert(bad), Err(TableError::InvalidArgument(_))));
++        let mut bad = entry([2, 0, 0, 0, 2, 1], &[1]);
++        if let TableActionType::Action(action) = bad.action.as_mut().unwrap().r#type.as_mut().unwrap() { action.action_id = 99; }
++        assert!(matches!(table.insert(bad), Err(TableError::InvalidArgument(_))));
++        let mut bad = entry([2, 0, 0, 0, 2, 1], &[1]);
++        if let TableActionType::Action(action) = bad.action.as_mut().unwrap().r#type.as_mut().unwrap() { action.params[0].param_id = 99; }
++        assert!(matches!(table.insert(bad), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn invalid_key_parameter_width_and_priority_are_rejected() {
++        let (mut table, _) = test_table();
++        let mut bad = entry([2, 0, 0, 0, 2, 1], &[1]);
++        if let FieldMatchType::Exact(exact) = bad.r#match[0].field_match_type.as_mut().unwrap() { exact.value.pop(); }
++        assert!(matches!(table.insert(bad), Err(TableError::InvalidArgument(_))));
++        assert!(matches!(table.insert(entry([2, 0, 0, 0, 2, 1], &[2, 0])), Err(TableError::InvalidArgument(_))));
++        let mut bad = entry([2, 0, 0, 0, 2, 1], &[1]);
++        bad.priority = 1;
++        assert!(matches!(table.insert(bad), Err(TableError::InvalidArgument(_))));
++    }
++
++    #[test]
++    fn driver_update_failure_preserves_hash_map() {
++        let (mut table, driver) = test_table();
++        let key = [2, 0, 0, 0, 2, 1];
++        table.insert(entry(key, &[1])).unwrap();
++        driver.0.lock().unwrap().update_result = CAM_FULL;
++        assert!(matches!(table.modify(entry(key, &[2])), Err(TableError::Driver { code: CAM_FULL, .. })));
++        assert_eq!(port_value(table.entries.get(key.as_slice()).unwrap()), &[1]);
++    }
++
++    #[test]
++    fn insert_delete_read_regression() {
++        let (mut table, driver) = test_table();
++        let key = [2, 0, 0, 0, 2, 1];
++        table.insert(entry(key, &[1])).unwrap();
++        assert_eq!(table.entries.len(), 1);
++        table.delete(entry(key, &[1])).unwrap();
++        assert!(table.entries.is_empty());
++        let state = driver.0.lock().unwrap();
++        assert_eq!((state.inserts, state.deletes), (1, 1));
++    }
++
++    #[test]
++    fn full_table_is_rejected_before_driver_insert() {
++        let (mut table, driver) = test_table();
++        table.schema.config.cam_config.num_entries = 1;
++        table.insert(entry([2, 0, 0, 0, 2, 1], &[1])).unwrap();
++        assert!(matches!(table.insert(entry([2, 0, 0, 0, 2, 2], &[1])), Err(TableError::ResourceExhausted)));
++        assert_eq!(driver.0.lock().unwrap().inserts, 1);
++    }
+ }
+
