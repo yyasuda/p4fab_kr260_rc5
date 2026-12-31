@@ -6,8 +6,8 @@ P4Fabの構築は2段階です。このrepositoryは2段階目です。
 
 | 段階 | Repository | 内容 |
 |---|---|---|
-| 1 | `p4fab_kr260_rc5_platform` | Linux platform（kernel、modules、initramfs、DTB、FIT、起動設定）。hardware ABIの正本 |
-| **2** | **これ**（`p4fab_kr260_rc5`） | FPGA、P4、P4Runtime Server |
+| 1 | [`p4fab_kr260_rc5_platform`](https://github.com/yyasuda/p4fab_kr260_rc5_platform) | Linux platform（kernel、modules、initramfs、DTB、FIT、起動設定）。hardware ABIの正本 |
+| **2** | **これ**（[`p4fab_kr260_rc5`](https://github.com/yyasuda/p4fab_kr260_rc5)） | FPGA、P4、P4Runtime Server |
 
 先に1段階目をKR260へ導入し、P4FabのLinuxで起動しておきます。必要なplatformのversion、kernel、hardware ABIのSHA-256は`config/platform-compatibility.env`にあります。**合わないplatformやpackageでは、buildもinstallも止まります**（[docs/linux-platform.md](docs/linux-platform.md)）。
 
