@@ -19,6 +19,12 @@ RC5.1からの変更は、Linux platformの分離、RC5.2専用のkernel名、�
 
 AMD Kria KR260向けのVitis Networking P4（VNP4 2.5）対応5ポートEthernet switchである。P4Runtime Serverによるtable/Register/Counter制御、9-bit one-hot ingress / bitmask egress、Atomic Multicast、有限・無制限Recirculation、21個の64-bit statistics counter、IEEE 802.3x classic PAUSE、FPGA Managerによるvolatile runtime loadを提供する。
 
+## P4Fab アーキテクチャ
+
+RC5系列（RC5.2を含む）に共通のハードウェアアーキテクチャを示す。
+
+![P4Fab KR260 RC5 architecture block diagram](docs/images/RC5_blocks.png)
+
 | Bit | 値 | Port | Interface |
 |---:|---|---|---|
 | 0 | `0x001` | J10A | PL RGMII（verilog-ethernet） |
