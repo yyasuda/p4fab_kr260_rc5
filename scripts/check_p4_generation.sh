@@ -20,11 +20,21 @@ mapfile -t generated_xcis < <(find "$build_root/p4/vivado_project/ip" -mindepth 
   exit 1
 }
 
-rg -q '"component_reference": "xilinx.com:ip:vitis_net_p4:2.5"' "$xci"
-rg -q '"USER_META_DATA_WIDTH":.*"value": "98"' "$xci"
-rg -q '"TDATA_NUM_BYTES":.*"value": "4"' "$xci"
-rg -q '"P4_FILE":.*"value": "'"$project_root"'/p4/main\.p4"' "$xci"
-rg -q '"P4C_ARGS":.*'"$build_root"'/p4/p4info/p4fab\.p4info\.json' "$xci"
+# Every requirement names the property, so that a failure is never silent.
+require_xci() {
+  local property=$1 pattern=$2
+  rg -q "$pattern" "$xci" && return
+  echo "P4FAB_P4_GENERATION_GUARD_FAIL: $property is not as required in $xci" >&2
+  echo "  required pattern: $pattern" >&2
+  echo "  found: $(rg "\"$property\"" "$xci" | cut -c1-300 || true)" >&2
+  exit 1
+}
+require_xci component_reference '"component_reference": "xilinx.com:ip:vitis_net_p4:2.5"'
+require_xci USER_META_DATA_WIDTH '"USER_META_DATA_WIDTH":.*"value": "106"'
+require_xci TDATA_NUM_BYTES '"TDATA_NUM_BYTES":.*"value": "4"'
+require_xci P4_FILE '"P4_FILE":.*"value": "'"$project_root"'/p4/main\.p4"'
+require_xci P4C_ARGS '"P4C_ARGS":.*'"$build_root"'/p4/p4info/p4fab\.p4info\.json'
+metadata_layout=$(python3 -I -B "$project_root/scripts/check_p4_metadata_layout.py" "$xci")
 
 if rg -n 'stage1g4_04g3_runtime_build|build_04j13_no_ila_final|build_05a2_' \
     "$build_root/p4"; then
@@ -38,3 +48,4 @@ echo "BUILD_ROOT=$build_root"
 echo "XCI=$xci"
 echo "P4_SOURCE=$project_root/p4/main.p4"
 echo "P4INFO=$p4info"
+echo "$metadata_layout"

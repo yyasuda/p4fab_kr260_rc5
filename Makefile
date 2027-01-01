@@ -162,6 +162,7 @@ $(P4_INPUT_IDENTITY): FORCE $(PROJECT_ROOT)/scripts/p4_input_identity.sh
 $(P4_OUTPUTS) &: $(PROJECT_ROOT)/p4/main.p4 $(PROJECT_ROOT)/tcl/generate_p4_ip.tcl \
 	$(P4_POLICY) $(PROJECT_ROOT)/config/platform.mk $(P4_INPUT_IDENTITY) | $(BUILD_DIR)/stamps
 	@mkdir -p $(BUILD_DIR)/p4 $(BUILD_DIR)/logs
+	@rm -f $(P4_GENERATION_GUARD)
 	@$(PROJECT_ROOT)/scripts/run_vivado.sh "$(VIVADO_SETTINGS)" \
 	  -mode batch -nolog -nojournal -notrace \
 	  -source $(PROJECT_ROOT)/tcl/generate_p4_ip.tcl \
@@ -175,8 +176,13 @@ $(P4_OUTPUTS) &: $(PROJECT_ROOT)/p4/main.p4 $(PROJECT_ROOT)/tcl/generate_p4_ip.t
 $(P4_PROVENANCE): $(P4_OUTPUTS) $(P4_INPUT_IDENTITY) $(PROJECT_ROOT)/scripts/write_p4_provenance.sh
 	@$(PROJECT_ROOT)/scripts/write_p4_provenance.sh $(PROJECT_ROOT) $(BUILD_DIR) $@ >/dev/null
 
-$(P4_GENERATION_GUARD): $(P4_OUTPUTS) $(P4_PROVENANCE) $(PROJECT_ROOT)/scripts/check_p4_generation.sh
-	@$(PROJECT_ROOT)/scripts/check_p4_generation.sh $(PROJECT_ROOT) $(BUILD_DIR) | tee $@
+# The result file is written only when every check passes, so a failed check runs again next time.
+$(P4_GENERATION_GUARD): $(P4_OUTPUTS) $(P4_PROVENANCE) $(PROJECT_ROOT)/scripts/check_p4_generation.sh \
+	$(PROJECT_ROOT)/scripts/check_p4_metadata_layout.py
+	@rm -f $@ $@.tmp
+	@$(PROJECT_ROOT)/scripts/check_p4_generation.sh $(PROJECT_ROOT) $(BUILD_DIR) > $@.tmp || { rm -f $@.tmp; exit 1; }
+	@mv $@.tmp $@
+	@cat $@
 
 # The driver Makefile that AMD generates includes its own x86.mak.  Only the compiler commands are
 # overridden here; no AMD file is copied into this repository.
