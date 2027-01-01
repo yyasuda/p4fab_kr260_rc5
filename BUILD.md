@@ -1,8 +1,8 @@
-# 5ポートP4Fab build手順（RC5.3、非DFX）
+# 5ポートP4Fab build手順（RC5.4、非DFX）
 
 ## Baseline
 
-正式なsource baselineはこのtree、generationは`0x085E0001`、hardware ABIは`p4fab-kr260-five-port-mask9-nondfx-1mib-v1`である。検証済みの識別値は[docs/validation/rc5.3/](docs/validation/rc5.3/README.md)にある。
+正式なsource baselineはこのtree、generationは`0x085E0001`、hardware ABIは`p4fab-kr260-five-port-mask9-nondfx-1mib-v1`である。検証済みの識別値は、FPGAが[docs/validation/rc5.3/](docs/validation/rc5.3/README.md)、P4Runtime Serverが[docs/validation/rc5.4/](docs/validation/rc5.4/README.md)にある。
 Generation IDはLinux runtimeとPL control ABIの互換性確認用に手動指定する。P4 source固有IDではなく、異なるP4 sourceへ同じ値を再利用しないことはrelease運用上の責任である。
 
 ## 必要環境

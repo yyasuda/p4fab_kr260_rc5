@@ -10,7 +10,7 @@ Linux platformは、別のrepository `p4fab_kr260_rc5_platform`（1段階目）�
   - `linux-platform/manifests/csr-register-layout.tsv`
 - 必要なplatformのversion、kernel名、build番号、写しのSHA-256は`config/platform-compatibility.env`にあります。
 
-RC5.3は、RC5.2と同じplatform（version `rc5.2`）を使います。`platform_version`はplatformのversionで、本repositoryのversionではありません。
+RC5.3とRC5.4は、RC5.2と同じplatform（version `rc5.2`）を使います。`platform_version`はplatformのversionで、本repositoryのversionではありません。
 
 本repositoryのbuildに、1段階目のcloneやbuild directoryは要りません。
 

@@ -1,8 +1,8 @@
-# Known limitations（RC5.3、非DFX）
+# Known limitations（RC5.4、非DFX）
 
 ## 検証していない項目
 
-RC5.3の実機試験（2027-01-01）は、Recirculationと既存機能の代表条件の試験である。Linux platformはRC5.2と同じなので、導入と起動の試験は繰り返していない。次の項目は確認していない。
+RC5.4の実機試験（2027-01-01）は、P4Runtime Serverの変更と、既存機能の代表条件の試験である。FPGAの設計はRC5.3と同じで、RC5.3の実機試験はRecirculationと既存機能の代表条件の試験だった。Linux platformはRC5.2と同じなので、導入と起動の試験は繰り返していない。次の項目は確認していない。
 
 | 項目 | 状態 |
 |---|---|
@@ -13,10 +13,10 @@ RC5.3の実機試験（2027-01-01）は、Recirculationと既存機能の代表�
 | 48時間を超える稼働 | 未確認 |
 | 長時間・高負荷のPAUSEと無損失、最大性能 | 未評価 |
 | PL内部へのbackpressure伝播 | INCONCLUSIVE（直接観測できない） |
-| LPM、Ternary、Optional | RC5の実機結果を継承（Serverのsourceは同じ） |
-| Range（TCAM） | RC5より前のServerで64件を確認。RC5以降では再試験していない |
-| Register、Counterの詳細試験 | RC5.1の実機結果を継承（P4とServerのsourceは同じ） |
-| RC5.3での電源を入れ直した起動、自動load | 未確認。RC5.2では確認済み |
+| LPM、Ternary、Optional | RC5の実機結果を継承。RC5.4のServerでは、実機で再試験していない（NOT RUN）。Hostで、応答とMMIOアクセスの列がRC5.3のServerと一致した |
+| Range（TCAM） | RC5より前のServerで64件を確認。RC5以降では再試験していない（NOT RUN）。Hostでの比較は上と同じ |
+| tag `rc5.4`のcommitから作り直したbinary | 実機では未確認。検証に使ったbinaryとの差は、文書だけ（[RELEASE.md](RELEASE.md)） |
+| RC5.3、RC5.4での電源を入れ直した起動、自動load | 未確認。RC5.2では確認済み |
 | 自動更新を有効にした長期運用 | 未確認 |
 | DFX | RC5.xの検証範囲外 |
 
@@ -60,6 +60,7 @@ packageの中の`p4fab-load`と`load.sh`を直接実行すると、合わないF
 - table match typeごとの検証範囲は`P4FAB_SPEC.md` §8に限る。混在構成などは未検証である。
 - Registerは`P4FAB_SPEC.md` §7の記述patternに従う。高負荷・同時アクセス時の挙動は未検証である。
 - P4Runtime Serverは、`SetForwardingPipelineConfig`、PacketIn/PacketOut、Meter、runtimeでのdefault action変更、`varbit`に対応しない。P4Runtimeの全機能は実装していない。
+- RC5.3までのP4Runtime Serverは、table、register、counterが1つもないP4では起動しない。RC5.4で直した（[docs/RELEASE_NOTES_RC5.4.md](docs/RELEASE_NOTES_RC5.4.md)）。
 - p4runtime-shellの依存固定は、CPython 3.10.12 / Linux x86_64で確認した。
 
 ## 構成と運用

@@ -1,4 +1,4 @@
-# 5ポートP4Fab runtime手順（RC5.3、非DFX）
+# 5ポートP4Fab runtime手順（RC5.4、非DFX）
 
 Linux platform（1段階目、`p4fab_kr260_rc5_platform`）はkernel、modules、initramfs、DTB、boot FITを持ち、FPGA runtime package（本repository）はbit.bin、P4Info、table tools、statistics、lifecycle helperを持つ。両者は`config/platform-compatibility.env`とhardware ABIで対応付け、build時とinstall時に検査する。
 
@@ -106,9 +106,27 @@ grep -E '^(package_id|generation_id|source_commit)=' "$HOME/p4fab-runtime/curren
 
 自分でbuildしたpackageのIDは、release文書のIDと一致しない（`RELEASE.md`「identityと機能の同一性」）。installしたpackageのIDを記録しておくこと。
 
+## RC5.3からの入れ替えと、戻すとき
+
+RC5.4で変わったのはP4Runtime Serverだけである。RC5.3で作ったruntime packageと、そのpackageのServer YAMLをそのまま使い、Serverだけを作り直して、下記「標準install」で導入する。TargetConfigの内容は変わらないので、作り直さなくてよい。この組合せは実機で確認した（[docs/validation/rc5.4/](docs/validation/rc5.4/README.md)）。
+
+1. tag `rc5.4`を新しいdirectoryに取得する。
+2. packageを作ったときのVNP4 driver（RC5.3のbuild treeの`build/software/driver`）を指定して、Serverを作る。
+
+   ```bash
+   p4runtime/scripts/build_server.sh --driver-root /path/to/rc5.3-tree/build/software/driver \
+     --output /path/to/new-server-build --fetch
+   ```
+
+3. 標準installに、RC5.3のpackage、新しいServer、そのSHA-256を渡す。FPGAはloadし直される。
+
+driverを残していない場合は、`rc5.4`のsourceでStage Aから作り直す。
+
+RC5.3のServerへ戻すときも、元のServerとSHA-256を渡して標準installをやり直す。Serverのlogはpackage IDごとに1つで、起動のたびに上書きされる。必要なら先に保存する。自動loadを使っている場合は、入れ替えた後に`sudo p4fab-autoload automatic`を実行し直す（下記「自動load」の節）。
+
 ## RC5.2からの入れ替えと、戻すとき
 
-RC5.3はRC5.2と同じLinux platform（version `rc5.2`）で動く。RC5.3のsourceで作ったpackageを、下記「標準install」で導入するだけでよい。BootFW、FIT、QSPI、Linux platformは更新しない。
+RC5.3とRC5.4は、RC5.2と同じLinux platform（version `rc5.2`）で動く。このrepositoryのsourceで作ったpackageを、下記「標準install」で導入するだけでよい。BootFW、FIT、QSPI、Linux platformは更新しない。
 
 `p4fab-stats`はpackageに入っているので、一緒に入れ替わる。**古い`p4fab-stats`の写しを別に使わないこと。** 統計ABIが違う（`docs/statistics-abi.md`）。
 
