@@ -21,6 +21,16 @@ RC5.2の実機試験（2026-12-28）は代表条件の試験である。次の�
 
 標準Ubuntu（P4Fabの導入前）の起動が、21回中1回、途中で止まったことがある。原因は分かっていない。復旧方法は1段階目の`docs/RECOVERY.md`にある。
 
+## 複数frameの同時Recirculationによる転送停止
+
+複数のframeを同時に再循環（egress maskのbit 7、`0x080`）させると、**全portの転送が停止することがある**。原因は調査中である。
+
+- 標準の`p4/main.p4`で、128 byteのframe 4個を間隔を空けずに送り、mask `0x082`（J10BとRecirculation）で再循環させたときに、停止を確認した。同じ条件の1、2、3個では停止しなかった（各1回の試験）。
+- 発生する条件は、frame長やほかのtrafficにも依存する可能性がある。**安全に同時再循環できるframe数は確定していない。** 3個以下なら安全という意味ではない。
+- 停止中も、P4Runtime Server、FPGA Manager、GEMの状態は正常に見える。時間をおいても回復しなかった。
+- FPGAを標準手順で再loadすると復旧することを確認した（`RUNTIME.md`）。
+- 再循環するframeが同時に1個だけの試験では、この停止は起きていない。再循環を使わない転送での発生は確認していない。
+
 ## VNP4 Hardware Evaluation license
 
 - 評価licenseでIPを作ると、Vivadoが次の警告を出す。
