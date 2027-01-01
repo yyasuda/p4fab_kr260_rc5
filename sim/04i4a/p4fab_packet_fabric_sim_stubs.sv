@@ -72,7 +72,7 @@ module p4fab_axis_demux_1to3 (
   end
 endmodule
 
-module vnp4_04b_cross_ip (
+module vitis_net_p4_core (
   input logic s_axis_aclk, input logic s_axis_aresetn,
   input logic cam_mem_aclk, input logic cam_mem_aresetn,
   input logic s_axi_aclk, input logic s_axi_aresetn,
