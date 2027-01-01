@@ -105,7 +105,7 @@ AMD VNP4 2.5のAXI4-Lite address mapでは、観測されたtable/extern object�
 | `255` | あり | **特別な無制限Recircモード**。Recircを許可し、countは255のまま |
 | 任意 | なし | Recircしない |
 
-- `254` での「drop」は **Recircコピーの抑止**を意味する。例えば `count=254, mask=0x080` なら実効mask=0でフレームdrop、`mask=0x081` ならRecircだけを除外しJ10Aコピーは出力する。
+- `254` での「drop」は **Recircコピーの抑止**を意味する。例えば `count=254, mask=0x080` なら実効mask=0でフレームdrop、`mask=0x081` ならRecircだけを除外しJ10Aコピーは出力する。どちらも`recirc_drop_packets`で1回数える（§4.3）。
 - `255` は通常の自動インクリメントでは到達しない**予約された特別値**。P4が明示的に設定することを想定する。P4によるcount書換え・0への再設定は許容する。
 - `255` での無制限動作は意図的なRecirc継続を可能にするもので、**進行保証やdeadlock不在を意味しない**。空き不足ならdropされ、循環から消える（§4.3）。
 - 旧RTLで `254` を抑止している条件を、単なるoff-by-oneバグと見なして削除しない。
@@ -121,7 +121,8 @@ Recircは、低遅延で再投入するための小容量buffer（3 bank）を�
 | 空きbankがなく、ほかの有効な宛先がない | frame全体を読み捨てる |
 
 - 判定は、controllerがframeの先頭を見た時点で1回だけ行う。空きを待たない。その後に空いても判定を変えない。
-- dropは`recirc_drop_packets`で数える（`docs/statistics-abi.md`）。`p4_drop_packets`には入らない。
+- **`recirc_drop_packets`は、P4が要求したRecirculationを、P4 Board Interface（P4 coreの外側にある、P4Fabの回路）が空き不足または回数上限（`254`、§4.2）によって拒否した回数である。** 1回の拒否で1だけ増える。両方に当たっても1である。
+  `255`で再循環したとき、P4がbit7を指定しなかったとき、P4がmask 0を指定したときは増えない。回数上限まで再循環して終わったframeでも1増える。`p4_drop_packets`には入らない（`docs/statistics-abi.md`）。
 - packet内のexport値は、P4が指定したmaskのままである。**bit7が立っていても、再循環したとは限らない。**
 - storeは、VNP4の入力が進まないと空かない。VNP4の出口で空きを待つと互いに待ち合うため、待たずにdropする。
 - **装置全体で再循環中のframeが常に2個以下なら、空き不足によるdropは起きない。3個以上では、dropが起きる可能性がある。** 1回に送るframeを2個以下にしても、前のframeが

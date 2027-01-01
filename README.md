@@ -15,7 +15,7 @@ P4Fabの構築は2つのステップに分かれています。このrepository�
 
 **1段階目のtagは`rc5.2`、2段階目（このrepository）のtagは`rc5.3`を使います。** RC5.3で変わったのは2段階目だけです。1段階目の手順書に、2段階目を`--branch rc5.2`で取得するcommandがあれば、`rc5.3`に読み替えてください。
 
-RC5.3は、複数のframeを同時に再循環（Recirculation）させると全portの転送が停止することがある、RC5.2の問題を直した版です。再循環用のbufferに空きがなければ、待たずに再循環をやめ、`recirc_drop_packets`で数えます。RC5.2を使っている場合は、FPGAのruntime packageを作り直して入れ替えます。Linux platformとBootFWの更新は要りません。変更点は[docs/RELEASE_NOTES_RC5.3.md](docs/RELEASE_NOTES_RC5.3.md)、RC5.1からRC5.2への変更点は[docs/RELEASE_NOTES_RC5.2.md](docs/RELEASE_NOTES_RC5.2.md)にあります。RC5・RC5.1のpackageは使えません。
+RC5.3は、複数のframeを同時に再循環（Recirculation）させると全portの転送が停止することがある、RC5.2の問題を直した版です。再循環用のbufferに空きがなければ、待たずに再循環をやめます。空き不足または回数上限で再循環を拒否した回数は、`recirc_drop_packets`で分かります。RC5.2を使っている場合は、FPGAのruntime packageを作り直して入れ替えます。Linux platformとBootFWの更新は要りません。変更点は[docs/RELEASE_NOTES_RC5.3.md](docs/RELEASE_NOTES_RC5.3.md)、RC5.1からRC5.2への変更点は[docs/RELEASE_NOTES_RC5.2.md](docs/RELEASE_NOTES_RC5.2.md)にあります。RC5・RC5.1のpackageは使えません。
 
 > **RC5.xは非DFX版である。** DFX static/RM workflow（`DFX_DEVELOPMENT.md`、`scripts/dfx_*`）は参考としてtreeに残しているが、RC5.xでは使えない。RC5.3の配布内容と検証範囲は[RELEASE.md](RELEASE.md)を正本とする。公開しているのはRC5.2からで、以前の版のsource、tag、Releaseは公開していない。
 

@@ -53,7 +53,7 @@ manifest format 5、endpoint count 5、firmware hash、generation、FIT configur
 
 - 5ポートそれぞれの`ingress_packets`、`ingress_bytes`、`egress_packets`、`egress_bytes`：20個
 - `p4_drop_packets`：1個
-- `recirc_drop_packets`：1個。Recirc storeに空きがなく、再循環をやめたframeの数（`P4FAB_SPEC.md` §4.3）
+- `recirc_drop_packets`：1個。P4が要求した再循環を、Recirc storeの空き不足または回数上限（`recirc_count=254`）で拒否した回数（`P4FAB_SPEC.md` §4.3）
 
 表示はJ10A `0x001`、J10B `0x002`、J10C/GEM1 `0x004`、J10D/GEM0 `0x008`、CPU/GEM2 `0x100`の順で、見出しに`port_mask`を示す。
 

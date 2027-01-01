@@ -26,8 +26,8 @@ RC5.3の実機試験（2027-01-01）は、Recirculationと既存機能の代表�
 
 - **無損失は保証しない。** 再循環用のbuffer（Recirc store）は3 bankだけの小さなものである。空きがなければ、待たずに再循環をやめる。ほかに有効な宛先があれば、そこへの転送は続ける。Recirculationだけを指定したframeは破棄する（`P4FAB_SPEC.md` §4.3）。
 - 装置全体で再循環中のframeが常に2個以下なら、空き不足によるdropは起きない。3個以上では、dropが起きる可能性がある。同時に再循環する数は、P4またはcontrol planeで管理する。
-- dropした数は`recirc_drop_packets`で分かる。どのframeがdropしたかは記録しない。
-- 宛先がRecirculationだけのframeは、最後まで再循環したことを外部portから観測できない。実機では、転送が停止しないこととdrop数だけを確かめた。
+- `recirc_drop_packets`は、空き不足と回数上限（`recirc_count=254`）で再循環を拒否した回数の合計である。内訳と、どのframeを拒否したかは記録しない。同時に2個以下でも、回数上限まで再循環するframeがあれば増える。
+- 宛先がRecirculationだけのframeは、最後まで再循環したことを外部portから観測できない。実機では、転送が停止しないことと`recirc_drop_packets`の増分だけを確かめた。
 - Recirc storeは、格納した順ではなくbank番号の小さい順に再投入する。再循環中のframeの順序が入れ替わることがある。特定のframeが長く待たされる可能性は、評価していない。
 
 ### RC5.2までの転送停止（RC5.3で対策済み）

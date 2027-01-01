@@ -18,7 +18,7 @@ module p4fab_axis_atomic_multicast_1to6_recirc (
  output logic recirc_drop_pulse
 );
  typedef enum logic [2:0] {IDLE,RESERVE,CAPTURE,PENDING,COMMIT,ABORT,DROP} st_t;
- st_t state; logic [5:0] selected; logic [8:0] admitted, effective; logic recirc_full; logic [15:0] bytes; logic [7:0] recirc_count_reg, frame_count; logic abort_needs_drain;
+ st_t state; logic [5:0] selected; logic [8:0] admitted, effective; logic recirc_full, recirc_refused; logic [15:0] bytes; logic [7:0] recirc_count_reg, frame_count; logic abort_needs_drain;
  assign recirc_count_next=recirc_count_reg;
  logic all_ready, all_reserved, all_complete, any_error, lifecycle_ok, input_fire;
  function automatic [8:0] admit(input [8:0] req, input logic g1,g0,input logic [7:0] rc);
@@ -31,6 +31,8 @@ module p4fab_axis_atomic_multicast_1to6_recirc (
    // here could block both for ever.  The Recirc copy is dropped instead.  Used in IDLE only, once per frame;
    // a bank that is free there stays free until RESERVE takes it, because only this controller reserves banks.
    recirc_full=admitted[7]&&!mc_reserve_ready[5]; effective=admitted; if(recirc_full) effective[7]=0;
+   // Statistics only: P4 asked for Recirc and does not get it, because the store is full or the count has reached its limit (254).
+   recirc_refused=s_axis_egress_mask[7]&&!effective[7];
    all_ready= &(~selected | mc_reserve_ready); all_reserved= &(~selected | mc_reserved);
    all_complete= &(~selected | mc_capture_complete); any_error=|(selected & mc_capture_error);
    lifecycle_ok=(!selected[3]||gem1_commit_eligible)&&(!selected[4]||gem0_commit_eligible);
@@ -48,7 +50,7 @@ module p4fab_axis_atomic_multicast_1to6_recirc (
  end
  always_ff @(posedge aclk or negedge aresetn) begin
   if(!aresetn) begin state<=IDLE; selected<=0; bytes<=0; recirc_count_reg<=0; frame_count<=0; abort_needs_drain<=0; recirc_drop_pulse<=0; end else begin recirc_drop_pulse<=0; case(state)
-   IDLE: if(s_axis_tvalid) begin selected<=lanes(effective); bytes<=0; frame_count<=recirc_count_in; abort_needs_drain<=0; recirc_drop_pulse<=recirc_full; state<= (effective==0)?DROP:RESERVE; end
+   IDLE: if(s_axis_tvalid) begin selected<=lanes(effective); bytes<=0; frame_count<=recirc_count_in; abort_needs_drain<=0; recirc_drop_pulse<=recirc_refused; state<= (effective==0)?DROP:RESERVE; end
    RESERVE: if(!lifecycle_ok) state<=DROP; else if(all_ready) state<=CAPTURE;
    CAPTURE: if(!lifecycle_ok||!all_reserved||any_error) begin abort_needs_drain<=1; state<=ABORT; end else if(input_fire) begin bytes<=bytes+((s_axis_tkeep[0])+(s_axis_tkeep[1])+(s_axis_tkeep[2])+(s_axis_tkeep[3])); if(s_axis_tlast) state<=PENDING; end
    PENDING: if(!lifecycle_ok||!all_reserved||any_error) begin abort_needs_drain<=0; state<=ABORT; end else if(all_complete) state<=COMMIT;

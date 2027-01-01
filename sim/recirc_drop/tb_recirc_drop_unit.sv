@@ -1,5 +1,5 @@
 `timescale 1ns/1ps
-// B1..B13: controller + Recirc store + live counters (all production RTL).  The five physical/CPU lanes are simple models
+// B1..B13 and T1..T12: controller + Recirc store + live counters + snapshot (all production RTL).  The five physical/CPU lanes are simple models
 // whose readiness the test controls.  +SEED=n selects the random part.
 module tb_recirc_drop_unit;
   logic clk=0, resetn=0; always #4 clk=~clk;
@@ -18,6 +18,9 @@ module tb_recirc_drop_unit;
   p4fab_live_counters #(.NUM_PORTS(5),.EGRESS_COMMIT_MODE(1'b1)) live(.clk(clk),.aresetn(resetn),.clear(clear),.ingress_tvalid('0),.ingress_tready('0),.ingress_tlast('0),.ingress_packet_length('0),
     .egress_tvalid('0),.egress_tready('0),.egress_tlast('0),.egress_tkeep('0),.egress_commit_valid(cv[4:0]),.egress_commit_bytes(cb),.p4_drop_pulse(1'b0),.recirc_drop_pulse(pulse),
     .ingress_packets(),.ingress_bytes(),.egress_packets(),.egress_bytes(),.p4_drop_packets(p4drop),.recirc_drop_packets(rdrop));
+  logic snap=0; logic [63:0] srdrop, sp4drop;
+  p4fab_counter_snapshot #(.NUM_PORTS(5)) shadow(.clk(clk),.aresetn(resetn),.snapshot(snap),.live_ingress_packets('0),.live_ingress_bytes('0),.live_egress_packets('0),.live_egress_bytes('0),
+    .live_p4_drop_packets(p4drop),.live_recirc_drop_packets(rdrop),.shadow_ingress_packets(),.shadow_ingress_bytes(),.shadow_egress_packets(),.shadow_egress_bytes(),.shadow_p4_drop_packets(sp4drop),.shadow_recirc_drop_packets(srdrop));
   // a frame is id, then id*64+word; lane g keeps the id of each committed frame, or -1 when it was damaged
   int got[6][$]; int aborted[6];
   function automatic logic [31:0] word(input int id,w); return w==0?id:id*4096+w; endfunction
@@ -49,8 +52,8 @@ module tb_recirc_drop_unit;
   function automatic int copies; copies=0; for(int g=0;g<5;g++) copies+=got[g].size(); endfunction
   function automatic bit last(input int g); return got[g].size()>0 && got[g][$]==nid; endfunction
   function automatic logic [5:0] lanes_of(input logic [8:0] m); return {m[7],m[3],m[2],m[8],m[0],m[1]}; endfunction
-  int seed, rr, n0, c0, d0, viol, big; logic [5:0] want; logic full_at; logic [63:0] prev_drop; int s0[6];
-  always @(posedge clk) if(dut.state==0&&sv) full_at<=mask[7]&&cnt!=8'hfe&&!rrdy[5];
+  int seed, rr, n0, c0, d0, nlim, viol, big; logic [5:0] want; logic refused_at; logic [63:0] prev_drop; int s0[6];
+  always @(posedge clk) if(dut.state==0&&sv) refused_at<=mask[7]&&(cnt==8'hfe||!rrdy[5]);
   initial begin
     if(!$value$plusargs("SEED=%d",seed)) seed=1; rr=$urandom(seed);
     fresh();
@@ -73,9 +76,9 @@ module tb_recirc_drop_unit;
     fresh(); fill(); lane_en[0]=0; fork send(128,9'h082,0); join_none clks(3000); check(rdrop==1,"B8 counted once during a long wait"); lane_en[0]=1; settle(); check(rdrop==1&&last(0),"B8 still once");
     // B9
     fresh(); fill(); one(64,9'h080,8'hfc); check(rdrop==1,"B9 count 252 dropped"); one(64,9'h080,8'hfd); check(rdrop==2,"B9 count 253 dropped"); one(64,9'h080,8'hff); check(rdrop==3,"B9 count 255 dropped");
-    one(64,9'h080,8'hfe); check(rdrop==3&&dut.state==0,"B9 count 254 ends normally, not counted"); one(64,9'h082,8'hfe); check(rdrop==3&&last(0)&&rc_commit==3,"B9 count 254 with J10B, not counted");
+    one(64,9'h080,8'hfe); check(rdrop==4&&dut.state==0,"B9 count 254 counted"); one(64,9'h082,8'hfe); check(rdrop==5&&last(0)&&rc_commit==3,"B9 count 254 with J10B, counted, J10B copy kept");
     // B10
-    one(64,9'h000,0); one(64,9'h040,0); one(64,9'h070,0); check(rdrop==3&&rc_commit==3,"B10 mask 0 and reserved bits not counted");
+    one(64,9'h000,0); one(64,9'h040,0); one(64,9'h070,0); check(rdrop==5&&rc_commit==3,"B10 mask 0 and reserved bits not counted");
     // B11
     fresh(); g1_en=0; one(64,9'h004,0); one(64,9'h084,0); check(rdrop==0&&rc_commit==1&&copies()==0,"B11 bank free: a disabled GEM1 is no Recirc drop"); repeat(2) one(64,9'h080,0);
     one(64,9'h084,0); check(rdrop==1&&copies()==0&&dut.state==0,"B11 full and GEM1 disabled: whole frame consumed, counted"); g1_en=1; one(64,9'h004,0); check(last(3),"B11 next frame passes");
@@ -88,24 +91,40 @@ module tb_recirc_drop_unit;
     fresh(); fill(); fork send(1514,9'h082,0); join_none clks(50); check(dut.state==2,"B13 in CAPTURE"); resetn=0; clks(1); check(rdrop==0&&rrdy=='1,"B13 reset in CAPTURE frees all"); fresh(); one(64,9'h082,0); check(rc_commit==1&&last(0),"B13 restart c");
     fresh(); fill(); fork send(1514,9'h080,0); join_none clks(50); check(dut.state==6,"B13 in DROP"); resetn=0; clks(1); fresh(); one(64,9'h082,0); check(rc_commit==1&&last(0)&&rdrop==0,"B13 restart d");
     fresh(); fill(); one(64,9'h080,0); clear=1; clks(1); clear=0; check(rdrop==0,"clear"); one(64,9'h080,0); check(rdrop==1,"counts again after clear");
+    // T1..T12: what recirc_drop_packets counts
+    fresh(); one(64,9'h002,0); one(64,9'h10f,8'hff); check(rdrop==0&&copies()==6,"T1 no Recirc request: 0");
+    fresh(); one(64,9'h080,8'hfd); check(rdrop==0&&rc_commit==1,"T2 count 253, bank free: 0, recirculated");
+    fresh(); fill(); one(64,9'h080,8'hfd); check(rdrop==1&&rc_commit==3,"T3 count 253, no bank: 1");
+    fresh(); one(64,9'h080,8'hfe); check(rdrop==1&&rc_commit==0&&rrdy=='1,"T4 count 254, bank free: 1, not recirculated");
+    fresh(); fill(); one(64,9'h080,8'hfe); check(rdrop==1&&rc_commit==3,"T5 count 254, no bank: 1, not 2");
+    fresh(); one(64,9'h080,8'hff); check(rdrop==0&&rc_commit==1,"T6 count 255, bank free: 0, recirculated");
+    fresh(); fill(); one(64,9'h080,8'hff); check(rdrop==1&&rc_commit==3,"T7 count 255, no bank: 1");
+    fresh(); one(64,9'h002,8'hfe); check(rdrop==0&&last(0),"T8 count 254, no Recirc request, bank free: 0"); fill(); one(64,9'h10e,8'hfe); check(rdrop==0&&last(0)&&last(2)&&last(3)&&last(4),"T8 count 254, no Recirc request, no bank: 0");
+    fresh(); one(777,9'h18f,8'hfe); check(rdrop==1&&rc_commit==0&&copies()==5&&last(0)&&last(1)&&last(2)&&last(3)&&last(4)&&live.egress_packets[2*64+:64]==1,"T9 count 254 with all five ports: 1, every copy kept");
+    fresh(); fill(); one(65,9'h180,8'hfe); check(rdrop==1&&copies()==1&&last(2),"T9 count 254 with the CPU port, no bank: 1");
+    for(int k=0;k<4;k++) begin fresh(); if(k[0]) fill(); lane_en[0]=0; fork send(128,9'h082,k[1]?8'hfe:8'h10); join_none clks(3000); check(dut.state==1&&rdrop==(k!=0),"T10 counted once while J10B waits 3000 cycles"); lane_en[0]=1; settle(); check(rdrop==(k!=0)&&last(0)&&rc_commit==(k[0]?3:(k==0)),"T10 still once after the wait"); end
+    fresh(); one(64,9'h000,8'hfe); one(64,9'h000,0); check(rdrop==0&&copies()==0&&dut.state==0,"T11 egress mask 0: 0, also at count 254"); fill(); one(64,9'h000,8'hfe); check(rdrop==0,"T11 egress mask 0, no bank: 0");
+    fresh(); one(64,9'h080,8'hfe); one(64,9'h082,8'hfe); snap=1; clks(1); snap=0; one(64,9'h080,8'hfe); check(rdrop==3&&srdrop==2&&sp4drop==0,"T12 snapshot holds"); clear=1; clks(1); clear=0; check(rdrop==0&&srdrop==2,"T12 clear leaves the snapshot");
+    @(negedge clk) live.recirc_drop_packets=64'h00000000_ffffffff; one(64,9'h080,8'hfe); check(rdrop==64'h1_00000000,"T12 carry into bit 32"); snap=1; clks(1); snap=0; check(srdrop==64'h1_00000000,"T12 64-bit snapshot");
+    @(negedge clk) live.recirc_drop_packets=64'h7fffffff_ffffffff; one(64,9'h080,8'hfe); check(rdrop==64'h80000000_00000000,"T12 carry into bit 63");
     $display("DIRECTED done passed=%0d failed=%0d",passed,failed);
     // random: independent expectation per frame; then the same with GEM eligibility changes (all copies or none)
-    for(int part=0;part<2;part++) begin fresh(); d0=0; fork: rnd
+    for(int part=0;part<2;part++) begin fresh(); d0=0; nlim=0; fork: rnd
       forever begin clks($urandom_range(1,400)); lane_en=$urandom; if($urandom_range(0,3)==0) lane_en='1; end
       forever begin clks($urandom_range(1,600)); drain=$urandom_range(0,2)!=0; end
       forever begin clks($urandom_range(20,900)); if(part==1) begin g1_ok=0; g0_ok=$urandom; clks($urandom_range(1,40)); g1_ok=1; g0_ok=1; end end
       forever begin clks(700); lane_en='1; clks(50); end
       begin for(int i=0;i<1500;i++) begin logic [8:0] m; logic [7:0] c; int len; m=$urandom; if($urandom_range(0,2)==0) m=9'h080; c=($urandom_range(0,3)==0)?8'hfd+$urandom_range(0,2):$urandom; len=($urandom_range(0,7)==0)?$urandom_range(1,1514):$urandom_range(1,128);
           for(int g=0;g<5;g++) s0[g]=got[g].size(); c0=rc_commit; prev_drop=rdrop; send(len,m,c); while(dut.state!=0) clks(1); clks(2);
-          want=lanes_of(m&9'h18f); if(c==8'hfe) want[5]=0; if(full_at) begin want[5]=0; d0++; end
-          if(rdrop!=prev_drop+full_at) begin failed++; if(failed<20) $display("FAIL random counter i=%0d",i); end
+          want=lanes_of(m&9'h18f); if(c==8'hfe) want[5]=0; if(refused_at) begin want[5]=0; d0++; if(c==8'hfe) nlim++; end
+          if(rdrop!=prev_drop+refused_at) begin failed++; if(failed<20) $display("FAIL random counter i=%0d",i); end
           big=0; for(int g=0;g<5;g++) if(got[g].size()!=s0[g]) begin big++; if(got[g].size()!=s0[g]+1||got[g][$]!=nid||!want[g]) begin failed++; if(failed<20) $display("FAIL random lane%0d i=%0d",g,i); end end
           if(rc_commit!=c0) big++; if(!(big==$countones(want)||(part==1&&big==0&&(want[3]||want[4])))) begin failed++; if(failed<20) $display("FAIL random copies i=%0d mask=%h want=%b copies=%0d",i,m,want,big); end
           else passed++; end disable rnd; end
       join
-      lane_en='1; drain=1; g1_ok=1; g0_ok=1; clks(3000); rr=0; foreach(out_id[i]) if(out_id[i]<0) rr++; check(out_id.size()==rc_commit&&rr==0,"random: every stored frame comes out intact"); check(rdrop==d0&&d0>50,"random: counter equals the full decisions");
-      $display("RANDOM part=%0d recirc=%0d drops=%0d aborts=%0d",part,rc_commit,d0,aborted[3]+aborted[4]); end
-    viol=dut.checker_i.violations; check(viol==0,"assertions"); $display("ASSERTIONS violations=%0d decisions=%0d drops=%0d full_while_other_lane_waits=%0d",viol,dut.checker_i.decisions,dut.checker_i.drops,dut.checker_i.full_while_waiting);
+      lane_en='1; drain=1; g1_ok=1; g0_ok=1; clks(3000); rr=0; foreach(out_id[i]) if(out_id[i]<0) rr++; check(out_id.size()==rc_commit&&rr==0,"random: every stored frame comes out intact"); check(rdrop==d0&&nlim>50&&d0>nlim+50,"random: counter equals the refused requests");
+      $display("RANDOM part=%0d recirc=%0d refused=%0d (count limit %0d) aborts=%0d",part,rc_commit,d0,nlim,aborted[3]+aborted[4]); end
+    viol=dut.checker_i.violations; check(viol==0,"assertions"); $display("ASSERTIONS violations=%0d decisions=%0d refused=%0d (count limit %0d) full_while_other_lane_waits=%0d",viol,dut.checker_i.decisions,dut.checker_i.drops,dut.checker_i.at_limit,dut.checker_i.full_while_waiting);
     if(failed==0) $display("RECIRC_DROP_UNIT_PASS seed=%0d checks=%0d",seed,passed); else $display("RECIRC_DROP_UNIT_FAIL seed=%0d failed=%0d",seed,failed); $finish; end
   initial begin #60ms; $display("RECIRC_DROP_UNIT_FAIL timeout state=%0d",dut.state); $finish; end
 endmodule

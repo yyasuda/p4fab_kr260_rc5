@@ -17,7 +17,7 @@ RC5.2で、複数のframeを同時に再循環させると全portの転送が停
 
 ## 統計
 
-- `recirc_drop_packets`を加えた。空き不足で再循環をやめたframeの数である。`p4_drop_packets`には入らない。
+- `recirc_drop_packets`を加えた。P4が要求した再循環を、空き不足または回数上限（`recirc_count=254`）で拒否した回数である。回数上限まで再循環して終わったframeでも1増える。`p4_drop_packets`には入らない。
 - 統計ABIは`five-port-v2`、counterは21個から22個になった。既存の21個の意味とoffsetは変えていない。
 - `p4fab-stats`はruntime packageに入っており、一緒に入れ替わる。以前の`p4fab-stats`は新しいcounterを表示しない。新しい`p4fab-stats`を以前のbitstreamに使うと、dropが常に0に見える（[statistics-abi.md](statistics-abi.md)）。
 

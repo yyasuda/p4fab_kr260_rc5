@@ -21,7 +21,7 @@ CSR配置とABI定義（`statistics-abi.env`）のための内部値である。
 | CPU/GEM2 | `0x100` | 2 | `0x060` | 7 |
 
 再循環したframeはingressへ再計数されず、Recircへのcopyはegressに計数されない。Recirculation（`0x080`）の
-専用counterは、空き不足で再循環をやめた数の`recirc_drop_packets`だけである。
+専用counterは、再循環の要求を拒否した回数の`recirc_drop_packets`だけである。
 
 計数位置と意味:
 
@@ -30,8 +30,10 @@ CSR配置とABI定義（`statistics-abi.env`）のための内部値である。
 - egress packet: Atomic Multicast controllerのcommit。全宛先のTX storeへの格納が完了したとき、宛先portごとに1回
 - egress byte: 同じcommitで、格納中に`popcount(TKEEP)`を積算したframe長を加算。P4処理後の長さで、FCSとMACのpaddingは含まない
 - P4 drop: P4が指定した`egress_port == 9'h000`のframe先頭accepted beatでframeごとに1回
-- Recirc drop: 再循環が必要なframeの先頭を見た時点で、Recirc storeに空きbankがないときに、frameごとに1回。ほかの宛先への
-  転送の有無によらない。`recirc_count=254`での終了は含めない。その後に残りの宛先がabortしても、取り消さない
+- Recirc drop: P4が要求したRecirculation（maskのbit7）を、P4 Board Interface（P4 coreの外側にある、P4Fabの回路）が拒否した回数。frameの先頭を見た時点で判定し、
+  次のどちらか、または両方に当たれば1回数える。ほかの宛先への転送の有無によらない。その後に残りの宛先がabortしても、取り消さない
+  - 空き不足: Recirc storeに空きbankがない
+  - 回数上限: `recirc_count=254`である（`255`は無制限なので、当たらない）
 
 ingressは「P4Fab fabricが受理したframe」、egressは「TX storeへ確定したframe」を数える。MACやLinuxでの送受信完了数ではない。
 
@@ -39,7 +41,13 @@ ingressは「P4Fab fabricが受理したframe」、egressは「TX storeへ確定
   CPU portでは、`eth2`の送信frame数とCPU/GEM2の`ingress_packets`の差で確認できる。
 - 途中でabortしたframeはegressに計数されない。
 - zero以外のmaskで有効な宛先が無くなったframe（予約bitだけのmask、停止中のGEMだけを指定したmaskなど）は、
-  破棄されるが`p4_drop_packets`へは含めない。Recirculationだけを指定して空きがなかったframeは`recirc_drop_packets`だけに入る。
+  破棄されるが`p4_drop_packets`へは含めない。Recirculationだけを指定して拒否されたframeは`recirc_drop_packets`だけに入る。
+
+`recirc_drop_packets`は、異常の数とは限らない。回数上限まで再循環して終わるframeは、正常に動作していても1増える。
+空き不足と回数上限の内訳は、このcounterだけでは分からない。次の終わり方は数えない。
+
+- P4がbit7を指定せずに再循環を終えた
+- P4がmask 0を指定した（`p4_drop_packets`で数える）
 
 ## SNAPSHOTとCLEAR
 
