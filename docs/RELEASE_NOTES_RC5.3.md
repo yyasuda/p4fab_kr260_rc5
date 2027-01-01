@@ -10,7 +10,7 @@ RC5.2で、複数のframeを同時に再循環させると全portの転送が停
 - bufferに空きがなければ、待たずにRecirculation宛てのcopyをdropする。
 - 同時に指定したほかの有効な宛先への転送は続ける。
 - 宛先がRecirculationだけのときは、frameを破棄する。
-- **Recirculationの無損失は保証しない。** 空き不足によるdropが起きないのは、再循環中のframeが装置全体で常に2個以下のときだけである。
+- **Recirculationの無損失は保証しない。** 再循環中のframeが装置全体で常に2個以下なら、空き不足によるdropは起きない。3個以上では、dropが起きる可能性がある。
 - 物理portとCPU portのbackpressure、PAUSE、lifecycleの仕様は変えていない。
 
 仕様は[../P4FAB_SPEC.md](../P4FAB_SPEC.md) §4.3、制約は[../KNOWN_LIMITATIONS.md](../KNOWN_LIMITATIONS.md)にある。この変更は、system全体にほかの原因による停止がないことを保証するものではない。

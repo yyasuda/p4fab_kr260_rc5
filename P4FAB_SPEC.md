@@ -124,7 +124,7 @@ Recircは、低遅延で再投入するための小容量buffer（3 bank）を�
 - dropは`recirc_drop_packets`で数える（`docs/statistics-abi.md`）。`p4_drop_packets`には入らない。
 - packet内のexport値は、P4が指定したmaskのままである。**bit7が立っていても、再循環したとは限らない。**
 - storeは、VNP4の入力が進まないと空かない。VNP4の出口で空きを待つと互いに待ち合うため、待たずにdropする。
-- **無損失になるのは、装置全体で再循環中のframeが常に2個以下のときだけである。** 1回に送るframeを2個以下にしても、前のframeが
+- **装置全体で再循環中のframeが常に2個以下なら、空き不足によるdropは起きない。3個以上では、dropが起きる可能性がある。** 1回に送るframeを2個以下にしても、前のframeが
   まだ循環していればdropが起こり得る。2個以下に保つ管理は、P4またはcontrol planeの責任とする。
 - この規則が除くのは、Recirc storeの空き待ちによる循環待ちである。物理／CPU portのbackpressure、PAUSE、HOL blockingは残る。
 
