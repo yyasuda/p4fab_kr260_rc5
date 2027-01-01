@@ -26,7 +26,7 @@ cp config/local.mk.example config/local.mk
 $EDITOR config/local.mk
 # Stage A: P4/VNP4、generated driver、bitstream/XSA（sandbox外でVivado）
 make check-tools runtime-build-inputs            # RUNTIME_BUILD_INPUTS_PASS
-# P4Runtime Server: 固定upstream + patch 0001〜0027、Stage A driverを静的link
+# P4Runtime Server: 固定upstream + patch 0001〜0028、Stage A driverを静的link
 p4runtime/scripts/build_server.sh --driver-root build/software/driver \
   --output /path/to/server-build [--fetch]                     # P4FAB_SERVER_BUILD_PASS
 # TargetConfig: 上記ServerをAArch64 QEMUで実行
@@ -40,7 +40,7 @@ P4FAB_TARGET_CONFIG=/path/to/targetconfig/target-config.json make runtime   # FI
 ```
 
 generation `0x085E0001`とFIT configuration `conf-1`はsource側の既定値である（`runtime-manifest`で確認する）。
-`p4runtime/scripts/run_server_qemu_regression.sh`は開発者向けの120件回帰（非配布の固定fixtureを使用）であり、利用者のbuildには不要である。詳細は`RUNTIME_BUILD_PROCEDURE.md`。
+`p4runtime/scripts/run_server_qemu_regression.sh`は開発者向けの125件回帰（非配布の固定fixtureを使用）であり、利用者のbuildには不要である。詳細は`RUNTIME_BUILD_PROCEDURE.md`。
 
 通常は`make`だけで同じ5ポートruntime graphを実行する。`make install`は生成済みruntimeを対象KR260へ導入するが、Linux kernel/FITはbuild・installしない。Linux platformは[docs/linux-platform.md](docs/linux-platform.md)の独立工程で扱う。
 

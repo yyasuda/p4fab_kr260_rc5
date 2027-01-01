@@ -1,7 +1,7 @@
 # P4Runtime development
 
-このdirectoryはP4Fab KR260向けP4Runtime Server開発の入口である。RC5.3（非DFX）のServerはRC5.2と同じで、
-固定upstreamへpatch 0001〜0027を適用し、Stage Aで生成したVNP4 driverを静的linkしてAArch64向けにbuildする（検証済みの識別値は`../docs/validation/rc5.3/`）。
+このdirectoryはP4Fab KR260向けP4Runtime Server開発の入口である。ServerはRC5.2・RC5.3のもの（patch 0001〜0027）にpatch 0028を加えたもので、
+固定upstreamへpatch 0001〜0028を適用し、Stage Aで生成したVNP4 driverを静的linkしてAArch64向けにbuildする（検証済みの識別値は`../docs/validation/rc5.3/`）。
 
 ## Directory roles
 
@@ -14,7 +14,7 @@
 ## 構成
 
 - VNP4 2.5専用である。`iHalt10/vnp4_runtime_server` `e26eb33ad186cd580a5004e09b87d06f26ceb7c8`へ、`server/prepare_source.sh`が
-  patch 0001〜0027を`PATCHES.sha256`の順に適用する。
+  patch 0001〜0028を`PATCHES.sha256`の順に適用する。
 - buildはx86_64 Linux HostでのAArch64 cross-buildで、test binaryはAArch64 QEMUで実行する
   （[build再現手順](docs/baseline/BUILD_REPRODUCTION.md)）。KR260上のnative buildは標準経路ではない。
 - VNP4が生成したP4Infoを、唯一のID正本とする。pipeline名は`main_control`。`varbit`には対応しない。

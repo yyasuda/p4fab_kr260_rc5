@@ -448,7 +448,7 @@ LPM tableとして受理するのは、STCAM modeだけである。ほかのmode
 | Range | TCAM | 済（64試験） | 同一hardware上でoverlapping rangeがcontrol-plane経由INSERTで受理されることを確認（compile-time診断とは無関係） |
 | Optional | TCAM（`otherMatchType: field_mask`経由） | 済（53試験） | 標準packaging経路が`field_mask`を`matchType: OPTIONAL`へ自動変換する（手動P4Info編集不要）。標準installで実機確認済み |
 
-Server側の正式patch適用範囲はpatch 0001〜0027（`p4runtime/server/patches/`）。
+Server側の正式patch適用範囲はpatch 0001〜0028（`p4runtime/server/patches/`）。
 
 Recirculation（有限、無制限、Multicastとの同時動作）と、LPM、Ternary、Optionalは、patch 0001〜0027のServerで実機確認した。Recirculationの空き不足時のdrop（§4.3）は、RC5.3で実機確認した。
 Range（TCAM）はpatch 0027までのServerでは再試験しておらず、上表の64件はそれ以前の結果である。

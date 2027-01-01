@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# P4Fab開発者向けServer回帰（内部qualification用、120件）。入力系列・fixture割当・
+# P4Fab開発者向けServer回帰（内部qualification用、125件）。入力系列・fixture割当・
 # 生成経路を固定する。KR260、Vivado、正式source tree、既存packageにはアクセス・変更しない。
 #
 # 固定fixture、固定upstream checkout、固定baseline driverを収めたartifact root（非配布）を
@@ -87,6 +87,9 @@ grep -q '0024-stcam-priority-width-characterization-and-bytestring-overlength.pa
 grep -q '0025-optional-field-mask-metadata-integration.patch' "$REPO/p4runtime/server/PATCHES.sha256" || { echo "ERROR: patch 0025 absent" >&2; exit 5; }
 grep -q '0026-stcam-explicit-priority-width-correction.patch' "$REPO/p4runtime/server/PATCHES.sha256" || { echo "ERROR: patch 0026 absent" >&2; exit 5; }
 grep -q '0027-normalize-value-hardening.patch' "$REPO/p4runtime/server/PATCHES.sha256" || { echo "ERROR: patch 0027 absent" >&2; exit 5; }
+# 08-12-3b: patch 0028 accepts a P4Info without typeInfo (program without any
+# table, register or counter).
+grep -q '0028-accept-omitted-type-info.patch' "$REPO/p4runtime/server/PATCHES.sha256" || { echo "ERROR: patch 0028 absent" >&2; exit 5; }
 
 expect_sha f6c55c65f35b5f71d6c471f6a9a3e8f77e981aca413b6016012e9bdc4fb9dc15 "$FIX/standard-table/main.json"
 expect_sha a73fab9350b5f4cd9316953071ff9294011e82eb8a8b7ada5ad15f10853fce6d "$FIX/standard-table/p4fab.p4info.json"
@@ -165,7 +168,7 @@ if seen != expected: raise SystemExit(f"unexpected action mapping: {seen}")
 print("TARGETCONFIG_ACTION_DRIVERINDEX_PASS", seen)
 PY
 
-echo '[4/5] fixed 120-test QEMU regression (79 base + 36 from 08-5o patches 0020-0026 + 5 new in 08-5o-7 patch 0027)'
+echo '[4/5] fixed 125-test QEMU regression (79 base + 36 from 08-5o patches 0020-0026 + 5 from patch 0027 + 5 from patch 0028)'
 export VNP4_P4INFO_JSON="$FIX/standard-table/p4fab.p4info.json"
 export VNP4_TARGET_CONFIG_JSON="$FIX/standard-table/target-config.json"
 export VNP4_PROGRAM_JSON="$FIX/standard-table/main.json"
@@ -205,15 +208,15 @@ cmp "$TEST_BINARY" "$BUILD_OUT/vnp4rs-test" || { echo 'ERROR: test binary differ
 REG_CMD="$QEMU -L $SYSROOT $TEST_BINARY --test-threads=1"
 echo "$REG_CMD" | tee -a "$COMMANDS"
 "$QEMU" -L "$SYSROOT" "$TEST_BINARY" --test-threads=1 2>&1 | tee "$OUTPUT_DIR/qemu-regression.log"
-grep -Eq 'test result: ok\. 120 passed; 0 failed' "$OUTPUT_DIR/qemu-regression.log" || { echo 'ERROR: expected 120/120 PASS signature not found' >&2; exit 7; }
+grep -Eq 'test result: ok\. 125 passed; 0 failed' "$OUTPUT_DIR/qemu-regression.log" || { echo 'ERROR: expected 125/125 PASS signature not found' >&2; exit 7; }
 
 echo '[5/5] save fixed input and output hashes'
 cp "$SERVER_BINARY" "$OUTPUT_DIR/vnp4rs"
 cp "$TEST_BINARY" "$OUTPUT_DIR/vnp4rs-test"
 find "$ARTIFACT_ROOT/fixtures" "$GEN" -type f -print0 | sort -z | xargs -0 sha256sum >"$OUTPUT_DIR/input-SHA256SUMS"
 sha256sum "$OUTPUT_DIR"/source.identity "$OUTPUT_DIR"/vnp4rs "$OUTPUT_DIR"/vnp4rs-test "$OUTPUT_DIR"/r5-target-config.generated.json >"$OUTPUT_DIR/output-SHA256SUMS"
-printf 'SERVER_BINARY=%s\nSERVER_BINARY_SHA256=%s\nTEST_BINARY=%s\nTEST_BINARY_SHA256=%s\nGENERATED_TARGET_CONFIG_SHA256=%s\nDRIVER_ROOT=%s\nDRIVER_LIB_A_SHA256=%s\nRESULT=120/120 PASS\n' \
+printf 'SERVER_BINARY=%s\nSERVER_BINARY_SHA256=%s\nTEST_BINARY=%s\nTEST_BINARY_SHA256=%s\nGENERATED_TARGET_CONFIG_SHA256=%s\nDRIVER_ROOT=%s\nDRIVER_LIB_A_SHA256=%s\nRESULT=125/125 PASS\n' \
   "$OUTPUT_DIR/vnp4rs" "$(sha256sum "$OUTPUT_DIR/vnp4rs" | awk '{print $1}')" "$OUTPUT_DIR/vnp4rs-test" "$(sha256sum "$OUTPUT_DIR/vnp4rs-test" | awk '{print $1}')" "$(sha256sum "$OUTPUT_DIR/r5-target-config.generated.json" | awk '{print $1}')" \
   "$DRIVER_ROOT" "$(sha256sum "$DRIVER_ROOT/lib/libvitisnetp4drv.a" | awk '{print $1}')" > "$OUTPUT_DIR/RESULT.txt"
 sha256sum "$OUTPUT_DIR"/RESULT.txt "$OUTPUT_DIR"/commands.log "$OUTPUT_DIR"/qemu-regression.log "$OUTPUT_DIR"/server-build.log "$OUTPUT_DIR"/standard-regression.log "$OUTPUT_DIR"/targetconfig-generation.log "$OUTPUT_DIR"/source.identity "$OUTPUT_DIR"/r5-target-config.generated.json "$OUTPUT_DIR"/vnp4rs "$OUTPUT_DIR"/vnp4rs-test > "$OUTPUT_DIR/SHA256SUMS"
-echo 'STANDARD_SERVER_REGRESSION_PASS 120/120'
+echo 'STANDARD_SERVER_REGRESSION_PASS 125/125'

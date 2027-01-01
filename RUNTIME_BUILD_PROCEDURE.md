@@ -67,7 +67,7 @@ p4runtime/scripts/build_server.sh \
 # P4FAB_SERVER_BUILD_PASS server=<output>/vnp4rs sha256=<...>
 ```
 
-- upstream `e26eb33…`をcloneし、patch 0001〜0027（`p4runtime/server/PATCHES.sha256`）を適用する。
+- upstream `e26eb33…`をcloneし、patch 0001〜0028（`p4runtime/server/PATCHES.sha256`）を適用する。
 - Cargo.toml、Cargo.lock、build.rsが変わっていないことを確認する。
 - 上のStage A driverを静的linkし、`--locked --offline`でAArch64 debug buildする。
 - 初回は`--fetch`を付けて、`Cargo.lock`の依存（crates.ioとgit依存の`p4runtime`）を`CARGO_HOME`へ取得する。network accessが必要。2回目以降はofflineでbuildできる。
@@ -80,7 +80,7 @@ Server binaryのSHA-256は、build directoryのpathによって変わる。debug
 
 Serverは、そのbuildで使ったStage A生成系列とmatchingなServerとして扱う。
 
-`p4runtime/scripts/run_server_qemu_regression.sh`は開発者向けの120件回帰で、非配布の固定fixtureを必要とする。利用者のbuildには不要である（`p4runtime/docs/baseline/BUILD_REPRODUCTION.md`）。
+`p4runtime/scripts/run_server_qemu_regression.sh`は開発者向けの125件回帰で、非配布の固定fixtureを必要とする。利用者のbuildには不要である（`p4runtime/docs/baseline/BUILD_REPRODUCTION.md`）。
 
 ## TargetConfig生成：AArch64 QEMU
 
@@ -116,6 +116,8 @@ qemu-aarch64 -L <sysroot> ../vnp4rs generate-target-config ../libvitisnetp4drv.s
 - `DriverIndex`：全actionに必須で、0から連番、重複なし。DriverIndexの無い旧形式（patch 0018以前）は、`check_target_config.py --allow-legacy-driverindex`を指定したときだけWARNとして扱う。このoptionは過去資料の調査専用で、本scriptは指定しない。
 - 重複要素がないこと：Table名・ID、match field名・ID、action名・ID、Register名、Counter名、GlobalActionsのID・名前、P4Info側のtable名、match field、actionRefs、register名、counter名。JSONの重複key（`json.load`は黙って後勝ちにする）も拒否する。
 - Register名・Counter名の集合と要素数。
+
+table、register、counterがどれもないP4では、件数はすべて0になり、P4Infoには`typeInfo`も入らない。これは正しい出力なので、P4Infoを書き換えない。Serverはpatch 0028からこのP4Infoを受け付ける。
 
 終了コード（`target-config.json`はいずれの失敗でも残らない）:
 

@@ -60,6 +60,7 @@ readonly patch_names=(
   0025-optional-field-mask-metadata-integration.patch
   0026-stcam-explicit-priority-width-correction.patch
   0027-normalize-value-hardening.patch
+  0028-accept-omitted-type-info.patch
 )
 (cd "$server_dir" && sha256sum -c PATCHES.sha256)
 mapfile -t manifest_names < <(awk '{sub(/^\*/, "", $2); sub(/^patches\//, "", $2); print $2}' "$server_dir/PATCHES.sha256")

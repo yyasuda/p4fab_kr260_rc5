@@ -35,7 +35,7 @@ Release assetは添付しない。GitHubが自動生成するsource archiveに�
 | Vivado / VNP4 | 2026.1 / 2.5 | AMD。licenseは次節 |
 | verilog-ethernet | submodule `77320a9471d19c7dd383914bc049e02d9f4f1ffb` | GitHub（MIT） |
 | Server upstream | `iHalt10/vnp4_runtime_server` `e26eb33ad186cd580a5004e09b87d06f26ceb7c8` | GitHub（MIT） |
-| Server patches | 0001〜0027、`p4runtime/server/PATCHES.sha256` | このrepository |
+| Server patches | 0001〜0028、`p4runtime/server/PATCHES.sha256` | このrepository |
 | Rust | 1.90.0、target `aarch64-unknown-linux-gnu` | rustup |
 | Client | p4runtime-shell 0.0.6、`bd97fb1c4b42d216fb7e601b14ff3ddee2596f14` | GitHub / PyPI（Apache-2.0） |
 | Linux kernel、toolchain、Ubuntu、BootFW 1.07 | 1段階目のrepositoryを参照 | 同左 |

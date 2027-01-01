@@ -26,7 +26,7 @@ Offline mirrorや既存local Git repositoryを使う場合は`--source /path/to/
 Scriptはdestinationの上書きを拒否し、次をfail-fastで検査する。
 
 - upstream URLとcommit `e26eb33ad186cd580a5004e09b87d06f26ceb7c8`
-- `PATCHES.sha256`と0001〜0027の順次適用（例: 0017 P4宣言順key packing、0018 table-local action ordinal、0019以降 Register/Counter・Optional P4Info、0020〜0027 非Exact table（Ternary/LPM/Range/Optional、STCAM priority幅、normalize強化））
+- `PATCHES.sha256`と0001〜0028の順次適用（例: 0017 P4宣言順key packing、0018 table-local action ordinal、0019以降 Register/Counter・Optional P4Info、0020〜0027 非Exact table（Ternary/LPM/Range/Optional、STCAM priority幅、normalize強化）、0028 `typeInfo`の省略）
 - patched indexの`git diff --check`
 - `Cargo.toml`、`Cargo.lock`、`build.rs`がupstreamから不変
 - patched Git tree identity
@@ -45,7 +45,7 @@ p4runtime/scripts/build_server.sh --driver-root "$BUILD_DIR/software/driver" \
 - `--driver-root`には、自身のStage Aで生成したmatching driverを指定する。
 - 利用者向けbuildに、非配布の固定baseline driverや回帰fixtureは必要ない。
 - 初回の依存取得（`--fetch`）とoffline buildの条件は、`../docs/baseline/BUILD_REPRODUCTION.md` §1に記載している。
-- 開発者向けの120件回帰（`../scripts/run_server_qemu_regression.sh`）は同書§2。
+- 開発者向けの125件回帰（`../scripts/run_server_qemu_regression.sh`）は同書§2。
 
 ## Server configuration
 

@@ -119,7 +119,7 @@ sudo "$HOME/p4fab-runtime/current/p4fab-stats" clear
 - [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md): 実機検証の要約
 - [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md): 適用範囲と制約
 - [docs/validation/rc5.3/](docs/validation/rc5.3/) / [docs/validation/rc5.2/](docs/validation/rc5.2/): RC5.3、RC5.2の検証記録
-- [p4runtime/README.md](p4runtime/README.md): P4Runtime Server（patch 0001〜0027）
+- [p4runtime/README.md](p4runtime/README.md): P4Runtime Server（patch 0001〜0028）
 - [docs/statistics-abi.md](docs/statistics-abi.md): 22 counterの配置と`p4fab-stats` CLI
 - [docs/gem-drivers.md](docs/gem-drivers.md): GEM0/GEM1専用driver
 - [docs/linux-platform.md](docs/linux-platform.md): 1段階目のLinux platformとの対応、互換性検査

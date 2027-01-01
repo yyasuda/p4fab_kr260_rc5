@@ -25,3 +25,4 @@ a1705283bac7ae9942c026c96412a7e471d287bb8c0bff3e5e4de7d7880b26a6  patches/0024-s
 428610d27777dd8445cc63846a9464df1d6a63972a432d00a4908696ac1b5f71  patches/0025-optional-field-mask-metadata-integration.patch
 4b48d8b64a326a95dfa0d834af10492fe50d97e9f60bd58f6bea190596e39530  patches/0026-stcam-explicit-priority-width-correction.patch
 7d3a0a68917bb82c8535e9a8cc7d2833596ee9cc5f82cdaf2dc3e53feaf2a683  patches/0027-normalize-value-hardening.patch
+381ec2597375fbfb7d2440bb695e58658c546777a3ae572514a69d302de8fba2  patches/0028-accept-omitted-type-info.patch

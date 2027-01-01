@@ -1,0 +1,134 @@
+diff --git a/src/server/service.rs b/src/server/service.rs
+index de5a6f5..9c3934c 100644
+--- a/src/server/service.rs
++++ b/src/server/service.rs
+@@ -705,6 +705,29 @@ mod tests {
+         assert_eq!(status.code(), Code::NotFound);
+     }
+ 
++    #[tokio::test]
++    async fn program_without_entities_reads_empty_and_rejects_unknown_ids() {
++        use p4runtime::p4::v1::{CounterEntry, entity};
++        let read = |entity: entity::Entity| async move {
++            read_entity_batch(&HashMap::new(), &HashMap::new(), &HashMap::new(), vec![Entity { entity: Some(entity) }]).await
++        };
++        assert!(read(entity::Entity::TableEntry(TableEntry::default())).await.unwrap().is_empty());
++        for (entity, code) in [
++            (entity::Entity::TableEntry(TableEntry { table_id: 1, ..Default::default() }), Code::NotFound),
++            (entity::Entity::RegisterEntry(RegisterEntry { register_id: 1, index: None, data: None }), Code::NotFound),
++            (entity::Entity::CounterEntry(CounterEntry { counter_id: 1, index: None, data: None }), Code::NotFound),
++            (entity::Entity::RegisterEntry(RegisterEntry::default()), Code::Unimplemented),
++            (entity::Entity::CounterEntry(CounterEntry::default()), Code::Unimplemented),
++        ] {
++            assert_eq!(read(entity).await.unwrap_err().code(), code);
++        }
++        let modify = p4runtime::p4::v1::update::Type::Modify;
++        let register = RegisterEntry { register_id: 1, index: None, data: None };
++        assert_eq!(apply_register_update(&HashMap::new(), register, modify).await.unwrap_err().code(), Code::NotFound);
++        let counter = CounterEntry { counter_id: 1, index: None, data: None };
++        assert_eq!(apply_counter_update(&HashMap::new(), counter, modify).await.unwrap_err().code(), Code::NotFound);
++    }
++
+     #[tokio::test]
+     async fn counter_all_index_modify_and_streamed_read_preserve_index_order() {
+         use p4runtime::p4::v1::{CounterData, CounterEntry};
+diff --git a/src/target/p4info.rs b/src/target/p4info.rs
+index 03c2899..0719bc7 100644
+--- a/src/target/p4info.rs
++++ b/src/target/p4info.rs
+@@ -38,7 +38,10 @@ struct JsonP4Info {
+     counters: Option<Vec<JsonCounter>>,
+     #[serde(rename = "directCounters", default)]
+     direct_counters: Option<Vec<serde_json::Value>>,
+-    #[serde(rename = "typeInfo")]
++    // VNP4 omits typeInfo when the program has no table, register or counter.
++    // Only an absent key means "empty"; null and any other value are still
++    // rejected in load_json.
++    #[serde(rename = "typeInfo", default = "empty_type_info")]
+     type_info: serde_json::Value,
+ }
+ 
+@@ -117,6 +120,9 @@ fn preamble(value: JsonPreamble) -> Preamble {
+     Preamble { id: value.id, name: value.name, alias: value.alias, annotations: value.annotations, ..Default::default() }
+ }
+ 
++// Value::default() is null, which load_json rejects, so the default is explicit.
++fn empty_type_info() -> serde_json::Value { serde_json::json!({}) }
++
+ pub fn load_json<P: AsRef<Path>>(path: P) -> Result<P4Info, P4InfoError> {
+     let path = path.as_ref();
+     let file = File::open(path).map_err(|source| P4InfoError::FileRead { path: path.to_path_buf(), source })?;
+@@ -511,6 +517,73 @@ mod tests {
+         assert!(load_json_from_value(json).is_ok());
+     }
+ 
++    // P4Info and TargetConfig as VNP4 2.5 and generate-target-config produce them
++    // for a program without any table, register or counter.
++    const EMPTY_PROGRAM_P4INFO: &str = r#"{"pkgInfo": {"arch": "xsa"}}"#;
++    const EMPTY_PROGRAM_TARGET_CONFIG: &str = r#"{
++        "Endian": 1, "TableListSize": 0, "TableList": {}, "CounterListSize": 0, "CounterList": [],
++        "RegisterListSize": 0, "RegisterList": [], "BuildInfo": null, "Interrupt": null, "CtrlConfig": null,
++        "GlobalActions": [{"ID": 0, "Name": "main55", "GlobalParams": []}]
++    }"#;
++
++    #[test]
++    fn omitted_type_info_is_the_same_as_an_empty_object() {
++        let omitted = load_json_from_value(EMPTY_PROGRAM_P4INFO).unwrap();
++        let explicit = load_json_from_value(r#"{"pkgInfo": {"arch": "xsa"}, "typeInfo": {}}"#).unwrap();
++        assert_eq!(omitted, explicit);
++        assert_eq!(omitted.pkg_info.as_ref().unwrap().arch, "xsa");
++        assert!(omitted.type_info.is_none());
++        assert!(omitted.tables.is_empty() && omitted.actions.is_empty());
++        assert!(omitted.registers.is_empty() && omitted.counters.is_empty());
++    }
++
++    #[test]
++    fn type_info_other_than_an_empty_object_is_still_rejected() {
++        for value in [
++            "null", "[]", "[{}]", "\"\"", "\"{}\"", "0", "1", "true", "false",
++            r#"{"structs": {}}"#, r#"{"newTypes": null}"#, r#"{"": {}}"#,
++        ] {
++            let json = format!(r#"{{"pkgInfo": {{"arch": "xsa"}}, "typeInfo": {value}}}"#);
++            let error = load_json_from_value(&json).expect_err(value);
++            assert!(matches!(error, P4InfoError::Invalid(_)), "typeInfo {value}: {error:?}");
++        }
++        let duplicated = r#"{"pkgInfo": {"arch": "xsa"}, "typeInfo": {}, "typeInfo": {}}"#;
++        assert!(matches!(load_json_from_value(duplicated), Err(P4InfoError::Json(_))));
++    }
++
++    #[test]
++    fn omitted_type_info_does_not_relax_other_checks() {
++        for json in [
++            r#"{"pkgInfo": {"arch": "xsa"}, "unexpected": []}"#,
++            r#"{"pkgInfo": {"arch": "xsa"}, "typeinfo": {}}"#,
++            r#"{"pkgInfo": {"arch": "xsa"}, "type_info": {}}"#,
++            r#"{"pkgInfo": {}}"#,
++            r#"{"pkgInfo": {"arch": "xsa"}, "tables": null}"#,
++            r#"{"pkgInfo": {"arch": "xsa"}, "directCounters": [{}]}"#,
++            r#"[]"#,
++            "",
++        ] {
++            assert!(load_json_from_value(json).is_err(), "{json}");
++        }
++    }
++
++    #[test]
++    fn empty_program_aligns_only_with_an_empty_target_config() {
++        let p4 = load_json_from_value(EMPTY_PROGRAM_P4INFO).unwrap();
++        let mut target: TargetConfigSchema = serde_json::from_str(EMPTY_PROGRAM_TARGET_CONFIG).unwrap();
++        align_target_config(&mut target, &p4).unwrap();
++        assert!(target.table_list.is_empty() && target.register_list.is_empty() && target.counter_list.is_empty());
++
++        // A P4Info without typeInfo must not pair with another program's TargetConfig.
++        for name in ["VNP4_TARGET_CONFIG_JSON", "VNP4_REGISTER_TARGET_CONFIG_JSON", "VNP4_COUNTER_TARGET_CONFIG_JSON"] {
++            let mut other = TargetConfigSchema::load_json(env::var(name).expect(name)).unwrap();
++            assert!(align_target_config(&mut other, &p4).is_err(), "{name}");
++        }
++        let (other_p4, _) = actual();
++        let mut target: TargetConfigSchema = serde_json::from_str(EMPTY_PROGRAM_TARGET_CONFIG).unwrap();
++        assert!(align_target_config(&mut target, &other_p4).is_err());
++    }
++
+     #[test]
+     fn invalid_p4info_unknown_field_is_still_rejected() {
+         let json = r#"{"pkgInfo": {"arch": "xsa"}, "typeInfo": {}, "unexpected": []}"#;

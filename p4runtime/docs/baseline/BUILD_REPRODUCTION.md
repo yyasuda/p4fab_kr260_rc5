@@ -5,10 +5,10 @@ Server buildには、用途の異なる2つの経路がある。混同しない�
 | 経路 | script | 入力 | 用途 |
 |---|---|---|---|
 | 利用者向けbuild | `p4runtime/scripts/build_server.sh` | 自身のStage A driver（`<BUILD_DIR>/software/driver`） | 自身のP4/bitstreamとmatchingなServerを作り、TargetConfig生成とinstallに使う |
-| 開発者向け120件回帰 | `p4runtime/scripts/run_server_qemu_regression.sh` | 非配布の固定fixture store（固定upstream checkout、fixture、baseline driver） | patch列の内部qualification（試験内容と合格基準は固定） |
+| 開発者向け125件回帰 | `p4runtime/scripts/run_server_qemu_regression.sh` | 非配布の固定fixture store（固定upstream checkout、fixture、baseline driver） | patch列の内部qualification（試験内容と合格基準は固定） |
 
 両経路とも、Server本体のbuildは`build_server.sh`で行う。
-- upstream `e26eb33ad186cd580a5004e09b87d06f26ceb7c8`にpatch 0001〜0027を適用する（`prepare_source.sh`、`PATCHES.sha256`）。
+- upstream `e26eb33ad186cd580a5004e09b87d06f26ceb7c8`にpatch 0001〜0028を適用する（`prepare_source.sh`、`PATCHES.sha256`）。
 - Cargo.toml、Cargo.lock、build.rsが変わっていないことを確認する。
 - driverを静的linkする（build.rsの既定、`cargo:rustc-link-lib=static=vitisnetp4drv`）。
 - Rust 1.90.0で、`--target aarch64-unknown-linux-gnu --locked --offline`のdebug buildを行う。
@@ -46,7 +46,7 @@ link証跡は、cargoの表示ではなく`cargo-target/.../build/vnp4rs-*/outpu
 
 binaryのSHA-256は、出力directoryのpathによって変わる（debug infoと、panic位置の文字列にsource pathが埋め込まれるため）。identityは、source、driver、link、binaryの各SHAの組で記録する。
 
-## 2. 開発者向け120件回帰
+## 2. 開発者向け125件回帰
 
 ```bash
 p4runtime/scripts/run_server_qemu_regression.sh \
@@ -62,12 +62,12 @@ p4runtime/scripts/run_server_qemu_regression.sh \
 artifact root（配布しない固定fixture）には、固定upstream checkout、fixture、baseline driver、R5 generation入力が入っている。これらは配布しない。
 
 scriptは次を行う:
-- upstream HEAD、`PATCHES.sha256`、patch 0019〜0027の存在、全fixtureのSHAを検査する。
+- upstream HEAD、`PATCHES.sha256`、patch 0019〜0028の存在、全fixtureのSHAを検査する。
 - `build_server.sh`でbuildする。
 - R5のTargetConfigを生成し、DriverIndexが`forward` 0、`drop` 1、`default_to_j10b` 2であることを確認する。
-- 固定fixtureを割り当てたQEMU回帰（`--test-threads=1`）を実行し、`test result: ok. 120 passed; 0 failed`を合格基準とする。
+- 固定fixtureを割り当てたQEMU回帰（`--test-threads=1`）を実行し、`test result: ok. 125 passed; 0 failed`を合格基準とする。
 
-`--driver-root`を省略すると、artifact rootの固定baseline driverを使う（従来の標準回帰）。Stage A driverでbuildしたServerを回帰する場合は、`--driver-root <BUILD_DIR>/software/driver`を指定する。両方のdriverで120/120を確認した。
+`--driver-root`を省略すると、artifact rootの固定baseline driverを使う（従来の標準回帰）。Stage A driverでbuildしたServerを回帰する場合は、`--driver-root <BUILD_DIR>/software/driver`を指定する。両方のdriverで125/125を確認した。
 
 fixtureの割当は次のとおり。`fixtures/table`は、generic Table/Pipelineには使用しない。
 
@@ -86,6 +86,6 @@ fixtureの割当は次のとおり。`fixtures/table`は、generic Table/Pipelin
 
 ## 4. patchの追加
 
-検証済みのpatch列は0001〜0027である（PATCHED_TREE `f4b03f7cb6b7923e98609c3e4ad2a4817df963b6`、QEMU回帰120件）。patchを追加するときは、patch本体、`PATCHES.sha256`、`prepare_source.sh`の適用リストを同時に更新し、clean sourceの生成、全回帰、識別値の記録を行う。
+検証済みのpatch列は0001〜0028である（PATCHED_TREE `7d43b97a82a40c82805d0f1ee4e519124396d5e8`、QEMU回帰125件）。patchを追加するときは、patch本体、`PATCHES.sha256`、`prepare_source.sh`の適用リストを同時に更新し、clean sourceの生成、全回帰、識別値の記録を行う。
 
 KR260上のnative buildは標準経路ではない。
