@@ -39,7 +39,8 @@ $(ABI_METADATA): $(TARGET_TOOL) $(HOST_TOOL)
 test: $(HOST_OUTPUT_DIR)/test_stats $(HOST_TOOL)
 	$(HOST_OUTPUT_DIR)/test_stats
 	$(HOST_TOOL) --abi | grep -q '^statistics_port_count=5$$'
-	$(HOST_TOOL) --abi | grep -q '^statistics_counter_count=21$$'
+	$(HOST_TOOL) --abi | grep -q '^statistics_counter_count=22$$'
+	$(HOST_TOOL) --abi | grep -q '^statistics_recirc_drop_packets_offset=0x008$$'
 
 $(HOST_OUTPUT_DIR)/test_stats: test_stats.c stats_core.c stats_core.h stats_abi.h
 	@mkdir -p $(HOST_OUTPUT_DIR)

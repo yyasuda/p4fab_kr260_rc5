@@ -8,6 +8,7 @@ module tb_p4fab_statistics_reset_boundary;
   logic [31:0] wdata,rdata; logic [3:0] wstrb; logic [1:0] bresp,rresp;
   logic arvalid,arready,rvalid,rready;
   integer pass_count=0;
+  logic rdrop=0; logic [63:0] lrdrop,srdrop; reg [31:0] hi;
   always #4 clk=~clk;
   task automatic check(input logic condition,input string name);
     if(!condition)$fatal(1,"FAIL: %s",name);
@@ -44,16 +45,16 @@ module tb_p4fab_statistics_reset_boundary;
     .clk(clk),.aresetn(data_aresetn),.clear(clear_pulse),
     .ingress_tvalid(iv),.ingress_tready(ir),.ingress_tlast(il),
     .ingress_packet_length(length),.egress_tvalid(ev),.egress_tready(er),
-    .egress_tlast(el),.egress_tkeep(keep),.p4_drop_pulse(1'b0),
+    .egress_tlast(el),.egress_tkeep(keep),.p4_drop_pulse(1'b0),.recirc_drop_pulse(rdrop),
     .ingress_packets(lip),.ingress_bytes(lib),.egress_packets(lep),
-    .egress_bytes(leb),.p4_drop_packets(ldrop));
+    .egress_bytes(leb),.p4_drop_packets(ldrop),.recirc_drop_packets(lrdrop));
   p4fab_counter_snapshot #(.NUM_PORTS(3)) snapshot(
     .clk(clk),.aresetn(data_aresetn),.snapshot(snapshot_pulse),
     .live_ingress_packets(lip),.live_ingress_bytes(lib),
     .live_egress_packets(lep),.live_egress_bytes(leb),
-    .live_p4_drop_packets(ldrop),.shadow_ingress_packets(sip),
+    .live_p4_drop_packets(ldrop),.live_recirc_drop_packets(lrdrop),.shadow_ingress_packets(sip),
     .shadow_ingress_bytes(sib),.shadow_egress_packets(sep),
-    .shadow_egress_bytes(seb),.shadow_p4_drop_packets(sdrop));
+    .shadow_egress_bytes(seb),.shadow_p4_drop_packets(sdrop),.shadow_recirc_drop_packets(srdrop));
   p4fab_statistics_axil #(.NUM_PORTS(3),.ADDR_WIDTH(12)) axil(
     .clk(clk),.aresetn(stats_axi_aresetn),.s_axi_awaddr(awaddr),
     .s_axi_awvalid(awvalid),.s_axi_awready(awready),.s_axi_wdata(wdata),
@@ -63,7 +64,7 @@ module tb_p4fab_statistics_reset_boundary;
     .s_axi_rdata(rdata),.s_axi_rresp(rresp),.s_axi_rvalid(rvalid),
     .s_axi_rready(rready),.shadow_ingress_packets(sip),
     .shadow_ingress_bytes(sib),.shadow_egress_packets(sep),
-    .shadow_egress_bytes(seb),.shadow_p4_drop_packets(sdrop),
+    .shadow_egress_bytes(seb),.shadow_p4_drop_packets(sdrop),.shadow_recirc_drop_packets(srdrop),
     .snapshot_pulse(snapshot_pulse),.clear_pulse(clear_pulse));
   initial begin
     iv=0;ir='1;il=0;length=0;ev=0;er='1;el=0;keep=0;
@@ -125,6 +126,19 @@ module tb_p4fab_statistics_reset_boundary;
     control_async_aresetn=1;repeat(4)@(posedge clk);
     axil_write(1);repeat(2)@(posedge clk);axil_read(12'h020,rd);
     check(rd==1,"AXI commands work after near-command reset recovery");
-    $display("ALL TESTS PASS: %0d/11",pass_count);$finish;
+    // recirc_drop_packets at 0x008/0x00c
+    axil_write(2);repeat(2)@(posedge clk);@(negedge clk);live.recirc_drop_packets=64'h1234_5678_ffff_fffe;
+    rdrop=1;repeat(3)@(posedge clk);@(negedge clk);rdrop=0;
+    axil_read(12'h008,rd);axil_read(12'h00c,hi);check({hi,rd}==0&&lrdrop==64'h1234_5679_0000_0001,"Recirc drop shadow keeps its value until SNAPSHOT");
+    axil_write(1);repeat(2)@(posedge clk);axil_read(12'h008,rd);axil_read(12'h00c,hi);
+    check({hi,rd}==64'h1234_5679_0000_0001,"Recirc drop LOW/HIGH at 0x008/0x00c");
+    axil_read(12'h010,rd);axil_read(12'h014,hi);check({hi,rd}==0,"P4 drop at 0x010/0x014 is separate");
+    axil_read(12'h004,rd);axil_read(12'h018,hi);check(rd==0&&hi==0,"remaining reserved words read zero");
+    axil_write(3);repeat(4)@(posedge clk);axil_read(12'h008,rd);
+    check(rd==1&&lrdrop==0,"CONTROL 11 snapshots and then clears the Recirc drop counter");
+    axil_write(1);repeat(2)@(posedge clk);axil_read(12'h008,rd);axil_read(12'h00c,hi);check({hi,rd}==0,"SNAPSHOT after CLEAR reads zero");
+    live.recirc_drop_packets=5;axil_write(1);repeat(2)@(posedge clk);data_aresetn=0;#1;
+    check(lrdrop==0&&srdrop==0,"packet reset clears the live and shadow Recirc drop counter");
+    $display("ALL TESTS PASS: %0d/18",pass_count);$finish;
   end
 endmodule

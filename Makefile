@@ -48,6 +48,7 @@ FIVE_PORT_GENERATION ?= 0x085E0001
 FIVE_PORT_FIT_CONFIGURATION ?= conf-1
 FIVE_PORT_BUILD_DIR ?= $(BUILD_DIR)/five-port
 FIVE_PORT_BIT := $(FIVE_PORT_BUILD_DIR)/artifacts/p4fab_five_port.bit
+FIVE_PORT_STATS_RTL_IDENTITY := $(FIVE_PORT_BUILD_DIR)/reports/statistics_rtl_identity.txt
 FIVE_PORT_XSA := $(FIVE_PORT_BUILD_DIR)/artifacts/p4fab_five_port.xsa
 FIVE_PORT_STAMP := $(FIVE_PORT_BUILD_DIR)/stamps/implementation.stamp
 FIVE_PORT_RUNTIME_DIR := $(FIVE_PORT_BUILD_DIR)/runtime/release
@@ -294,7 +295,8 @@ $(FIVE_PORT_STAMP): $(P4_OUTPUTS) $(P4_PROVENANCE) $(P4_GENERATION_GUARD) \
 	$(FIVE_PORT_RTL_SOURCES) \
 	$(PROJECT_ROOT)/constraints/stage1g4_five_port_final.xdc \
 	$(PROJECT_ROOT)/constraints/pause_config_mailbox_five_port.xdc
-	@mkdir -p $(FIVE_PORT_BUILD_DIR)/stamps $(FIVE_PORT_BUILD_DIR)/logs
+	@mkdir -p $(FIVE_PORT_BUILD_DIR)/stamps $(FIVE_PORT_BUILD_DIR)/logs $(FIVE_PORT_BUILD_DIR)/reports
+	@$(PROJECT_ROOT)/scripts/statistics_rtl_identity.sh sources $(PROJECT_ROOT) $(FIVE_PORT_STATS_RTL_IDENTITY)
 	@P4FAB_BUILD_DIR=$(FIVE_PORT_BUILD_DIR) \
 	 P4FAB_VNP4_XCI=$(P4_XCI) P4FAB_GENERATION=$(FIVE_PORT_GENERATION) \
 	 P4FAB_VNP4_PHYS_BASE=$(VNP4_PHYS_BASE) P4FAB_VNP4_PLATFORM_RANGE=$(VNP4_PLATFORM_RANGE) \
@@ -305,6 +307,7 @@ $(FIVE_PORT_STAMP): $(P4_OUTPUTS) $(P4_PROVENANCE) $(P4_GENERATION_GUARD) \
 	   -source $(PROJECT_ROOT)/tcl/build_five_port.tcl \
 	   -log $(FIVE_PORT_BUILD_DIR)/logs/vivado_five_port.log
 	@test -s $(FIVE_PORT_BIT) && test -s $(FIVE_PORT_XSA)
+	@$(PROJECT_ROOT)/scripts/statistics_rtl_identity.sh bitstream $(PROJECT_ROOT) $(FIVE_PORT_BIT) $(FIVE_PORT_STATS_RTL_IDENTITY)
 	@touch $@
 
 five-port-hardware: $(FIVE_PORT_STAMP)
@@ -320,6 +323,7 @@ $(FIVE_PORT_RUNTIME_STAMP): $(FIVE_PORT_STAMP) $(P4_PROVENANCE) $(TABLE_INFO) $(
 	$(PROJECT_ROOT)/scripts/package_five_port_runtime.sh \
 	$(PROJECT_ROOT)/scripts/verify_statistics_abi.sh \
 	$(PROJECT_ROOT)/scripts/verify_runtime_statistics.sh \
+	$(PROJECT_ROOT)/scripts/statistics_rtl_identity.sh \
 	$(PROJECT_ROOT)/scripts/check_platform_compatibility.sh \
 	$(PROJECT_ROOT)/scripts/verify_platform_contract.py \
 	$(PROJECT_ROOT)/scripts/verify_fpga_abi.py \

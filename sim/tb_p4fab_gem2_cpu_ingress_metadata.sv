@@ -103,12 +103,12 @@ module tb_p4fab_gem2_cpu_ingress_metadata;
     .ingress_tlast({cpu_tlast, 2'b00}),
     .ingress_packet_length({store_packet_length, 32'b0}),
     .egress_tvalid('0), .egress_tready('0), .egress_tlast('0),
-    .egress_tkeep('0), .p4_drop_pulse(1'b0),
+    .egress_tkeep('0), .p4_drop_pulse(1'b0), .recirc_drop_pulse(1'b0),
     .ingress_packets(stats_ingress_packets),
     .ingress_bytes(stats_ingress_bytes),
     .egress_packets(stats_egress_packets),
     .egress_bytes(stats_egress_bytes),
-    .p4_drop_packets(stats_drop_packets));
+    .p4_drop_packets(stats_drop_packets), .recirc_drop_packets());
 
   // P4Fab SI2-equivalent self-checking sink and cycle-by-cycle AXIS stall
   // assertion.  All checks observe the direct CPU metadata boundary.

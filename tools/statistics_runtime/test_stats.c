@@ -96,8 +96,10 @@ int main(void)
     int result;
 
     expect(P4FAB_STATS_PORT_COUNT == 5, "port count must be five");
-    expect(P4FAB_STATS_COUNTER_COUNT == 21, "counter count must be twenty-one");
+    expect(P4FAB_STATS_COUNTER_COUNT == 22, "counter count must be twenty-two");
     expect(P4FAB_STATS_CONTROL == 0x000 &&
+           P4FAB_STATS_RECIRC_DROP_PACKETS_LOW == 0x008 &&
+           P4FAB_STATS_RECIRC_DROP_PACKETS_HIGH == 0x00c &&
            P4FAB_STATS_DROP_PACKETS_LOW == 0x010 &&
            P4FAB_STATS_DROP_PACKETS_HIGH == 0x014 &&
            P4FAB_STATS_PORT_STRIDE == 0x020,
@@ -141,13 +143,14 @@ int main(void)
             set64(&c, P4FAB_STATS_PORT_BASE + p * P4FAB_STATS_PORT_STRIDE + i * 8,
                   (UINT64_C(0x100000000) * (p + 1)) + i + 1);
     set64(&c, P4FAB_STATS_DROP_PACKETS_LOW, UINT64_C(0xffffffffffffffff));
+    set64(&c, P4FAB_STATS_RECIRC_DROP_PACKETS_LOW, UINT64_C(0x1234567890abcdef));
     request = (struct p4fab_stats_request){.action = P4FAB_STATS_SHOW};
     text = execute_capture(&c, &request, &result);
     expect(result == 0 && c.write_count == 1 && c.write_values[0] == 1,
            "show must write CONTROL=1 once");
-    expect(c.event_count == 43 && c.events[0] == 'W',
+    expect(c.event_count == 45 && c.events[0] == 'W',
            "show must commit SNAPSHOT before shadow reads");
-    expect(c.read_count == 42, "show must read exactly 21 LOW/HIGH pairs");
+    expect(c.read_count == 44, "show must read exactly 22 LOW/HIGH pairs");
     {
         char *cursor = text;
         for (p = 0; p < P4FAB_STATS_PORT_COUNT; p++) {
@@ -182,8 +185,10 @@ int main(void)
                 cursor += value_written;
             }
         }
-        expect(strstr(cursor, "Global\n  p4_drop_packets  ") != NULL,
-               "global counter remains a separate section");
+        expect(strcmp(cursor, "Global\n"
+                              "  p4_drop_packets  18446744073709551615\n"
+                              "  recirc_drop_packets 1311768467294899695\n") == 0,
+               "global counters are the last, separate section");
     }
     expect(strstr(text, "18446744073709551615"),
            "64-bit reconstruction");
@@ -198,15 +203,18 @@ int main(void)
     expect(c.reads[40] == P4FAB_STATS_DROP_PACKETS_LOW &&
            c.reads[41] == P4FAB_STATS_DROP_PACKETS_HIGH,
            "global drop LOW/HIGH offsets");
+    expect(c.reads[42] == P4FAB_STATS_RECIRC_DROP_PACKETS_LOW &&
+           c.reads[43] == P4FAB_STATS_RECIRC_DROP_PACKETS_HIGH,
+           "Recirc drop LOW/HIGH offsets");
     free(text);
-    puts("PASS 4: show reads all 21 counters at exact offsets after SNAPSHOT");
+    puts("PASS 4: show reads all 22 counters at exact offsets after SNAPSHOT");
 
     memset(&c, 0, sizeof(c));
     request = (struct p4fab_stats_request){.action = P4FAB_STATS_SHOW,
                                            .clear_after_snapshot = true};
     text = execute_capture(&c, &request, &result);
     expect(result == 0 && c.write_count == 1 && c.write_values[0] == 3 &&
-           c.read_count == 42, "-c show semantics");
+           c.read_count == 44, "-c show semantics");
     expect(c.events[0] == 'W', "-c show command must precede shadow reads");
     free(text);
     puts("PASS 5: -c show writes CONTROL=3 before all shadow reads");
@@ -215,7 +223,7 @@ int main(void)
     request = (struct p4fab_stats_request){.action = P4FAB_STATS_SHOW,
                                            .no_snapshot = true};
     text = execute_capture(&c, &request, &result);
-    expect(result == 0 && c.write_count == 0 && c.read_count == 42,
+    expect(result == 0 && c.write_count == 0 && c.read_count == 44,
            "-n show must be read-only");
     free(text);
     puts("PASS 6: -n show reads all shadows without CONTROL write");
@@ -227,9 +235,10 @@ int main(void)
         expect(stream != NULL && p4fab_stats_write_abi(stream) == 0,
                "write ABI metadata");
         fclose(stream);
-        expect(strstr(abi, "statistics_abi_version=five-port-v1\n") &&
+        expect(strstr(abi, "statistics_abi_version=five-port-v2\n") &&
                strstr(abi, "statistics_port_count=5\n") &&
-               strstr(abi, "statistics_counter_count=21\n") &&
+               strstr(abi, "statistics_counter_count=22\n") &&
+               strstr(abi, "statistics_recirc_drop_packets_offset=0x008\n") &&
                strstr(abi, "statistics_port_4=J10D/GEM0,4,3,0x0a0\n") &&
                strstr(abi, "statistics_source_identity="),
                "machine-readable ABI metadata");

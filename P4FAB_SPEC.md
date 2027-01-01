@@ -92,7 +92,7 @@ AMD VNP4 2.5のAXI4-Lite address mapでは、観測されたtable/extern object�
 - Egress maskのbit7を指定すると、当該フレームをRecirc storeへ送り、Ingress MUXから再度VNP4へ投入する。
 - Recircと物理／CPU出力を同時選択できる。選択された各出力へは **Atomic reserve/capture/commit** を適用し、部分的に完成したフレームを公開しない。
 - Recircのみ（`0x080`）は外部ポートにコピーを出さない。検証では内部commit/drain/再投入を観測する。
-- 既存のMulticastを壊さないこと。HOL blockingは許容するが、ハードウェアdeadlockを仕様として許容するものではない。
+- 既存のMulticastを壊さないこと。HOL blockingは許容するが、ハードウェアdeadlockを仕様として許容するものではない。空き不足時の扱いは§4.3。
 
 ### 4.2 `recirc_count`：特別値254/255
 
@@ -107,8 +107,26 @@ AMD VNP4 2.5のAXI4-Lite address mapでは、観測されたtable/extern object�
 
 - `254` での「drop」は **Recircコピーの抑止**を意味する。例えば `count=254, mask=0x080` なら実効mask=0でフレームdrop、`mask=0x081` ならRecircだけを除外しJ10Aコピーは出力する。
 - `255` は通常の自動インクリメントでは到達しない**予約された特別値**。P4が明示的に設定することを想定する。P4によるcount書換え・0への再設定は許容する。
-- `255` での無制限動作は意図的なRecirc継続を可能にするもので、**進行保証やdeadlock不在を意味しない**。
+- `255` での無制限動作は意図的なRecirc継続を可能にするもので、**進行保証やdeadlock不在を意味しない**。空き不足ならdropされ、循環から消える（§4.3）。
 - 旧RTLで `254` を抑止している条件を、単なるoff-by-oneバグと見なして削除しない。
+
+### 4.3 Recirc storeの空き不足とdrop
+
+Recircは、低遅延で再投入するための小容量buffer（3 bank）を持つportである。**無損失は保証しない。**
+
+| 条件 | 動作 |
+|---|---|
+| 空きbankがある | 再循環する |
+| 空きbankがなく、ほかの有効な宛先がある | Recirc宛てのcopyだけをdropし、残りの宛先へ§4.1のatomicityで転送する |
+| 空きbankがなく、ほかの有効な宛先がない | frame全体を読み捨てる |
+
+- 判定は、controllerがframeの先頭を見た時点で1回だけ行う。空きを待たない。その後に空いても判定を変えない。
+- dropは`recirc_drop_packets`で数える（`docs/statistics-abi.md`）。`p4_drop_packets`には入らない。
+- packet内のexport値は、P4が指定したmaskのままである。**bit7が立っていても、再循環したとは限らない。**
+- storeは、VNP4の入力が進まないと空かない。VNP4の出口で空きを待つと互いに待ち合うため、待たずにdropする。
+- **無損失になるのは、装置全体で再循環中のframeが常に2個以下のときだけである。** 1回に送るframeを2個以下にしても、前のframeが
+  まだ循環していればdropが起こり得る。2個以下に保つ管理は、P4またはcontrol planeの責任とする。
+- この規則が除くのは、Recirc storeの空き待ちによる循環待ちである。物理／CPU portのbackpressure、PAUSE、HOL blockingは残る。
 
 ## 5. Timestampの仕様
 

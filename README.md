@@ -17,7 +17,7 @@ RC5.1からの変更は、Linux platformの分離、RC5.2専用のkernel名、�
 
 > **RC5.xは非DFX版である。** DFX static/RM workflow（`DFX_DEVELOPMENT.md`、`scripts/dfx_*`）は参考としてtreeに残しているが、RC5.xでは使えない。RC5.2の配布内容と検証範囲は[RELEASE.md](RELEASE.md)を正本とする。公開しているのはRC5.2からで、以前の版のsource、tag、Releaseは公開していない。
 
-AMD Kria KR260向けのVitis Networking P4（VNP4 2.5）対応5ポートEthernet switchである。P4Runtime Serverによるtable/Register/Counter制御、9-bit one-hot ingress / bitmask egress、Atomic Multicast、有限・無制限Recirculation、21個の64-bit statistics counter、IEEE 802.3x classic PAUSE、FPGA Managerによるvolatile runtime loadを提供する。
+AMD Kria KR260向けのVitis Networking P4（VNP4 2.5）対応5ポートEthernet switchである。P4Runtime Serverによるtable/Register/Counter制御、9-bit one-hot ingress / bitmask egress、Atomic Multicast、有限・無制限Recirculation、22個の64-bit statistics counter、IEEE 802.3x classic PAUSE、FPGA Managerによるvolatile runtime loadを提供する。
 
 ## P4Fab アーキテクチャ
 
@@ -99,7 +99,7 @@ TARGET_HOST=<kr260-management-host> TARGET_USER=ubuntu \
 
 ### Statistics quick check
 
-`p4fab-stats`は、5ポートそれぞれのingress/egress packets/bytes（20個）とP4 drop（1個）の、合計21個の64-bit counterを、`port_mask`付きの見出しで表示する。
+`p4fab-stats`は、5ポートそれぞれのingress/egress packets/bytes（20個）、P4 drop、Recirculation drop（各1個）の、合計22個の64-bit counterを、`port_mask`付きの見出しで表示する。
 
 ```bash
 sudo "$HOME/p4fab-runtime/current/p4fab-stats" show
@@ -118,7 +118,7 @@ sudo "$HOME/p4fab-runtime/current/p4fab-stats" clear
 - [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md): 適用範囲と制約
 - [docs/validation/rc5.2/](docs/validation/rc5.2/): RC5.2の検証記録
 - [p4runtime/README.md](p4runtime/README.md): P4Runtime Server（patch 0001〜0027）
-- [docs/statistics-abi.md](docs/statistics-abi.md): 21 counterの配置と`p4fab-stats` CLI
+- [docs/statistics-abi.md](docs/statistics-abi.md): 22 counterの配置と`p4fab-stats` CLI
 - [docs/gem-drivers.md](docs/gem-drivers.md): GEM0/GEM1専用driver
 - [docs/linux-platform.md](docs/linux-platform.md): 1段階目のLinux platformとの対応、互換性検査
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): third-party componentとlicense

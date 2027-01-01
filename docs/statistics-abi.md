@@ -7,7 +7,7 @@ P4 counter externではなく、packet fabric自身の観測機能である。
 
 statistics slotは`0=J10B / 1=J10A / 2=CPU-GEM2 / 3=J10C-GEM1 / 4=J10D-GEM0`である。各portは64-bitの
 `ingress_packets`、`ingress_bytes`、`egress_packets`、`egress_bytes`を持ち、globalに
-64-bitの`p4_drop_packets`を持つ。構造は将来のport追加に対応する。CPU/GEM2も物理portと同じ4 counterを持つ。
+64-bitの`p4_drop_packets`と`recirc_drop_packets`を持つ。構造は将来のport追加に対応する。CPU/GEM2も物理portと同じ4 counterを持つ。
 
 P4の`port_mask`、statistics slot、旧fabric IDは別の番号である。利用者が使うのは`port_mask`で、slotとfabric IDは
 CSR配置とABI定義（`statistics-abi.env`）のための内部値である。
@@ -20,8 +20,8 @@ CSR配置とABI定義（`statistics-abi.env`）のための内部値である。
 | J10D/GEM0 | `0x008` | 4 | `0x0a0` | 3 |
 | CPU/GEM2 | `0x100` | 2 | `0x060` | 7 |
 
-Recirculation（`0x080`）に専用counterはない。再循環したframeはingressへ再計数されず、Recircへのcopyはegressに
-計数されない。
+再循環したframeはingressへ再計数されず、Recircへのcopyはegressに計数されない。Recirculation（`0x080`）の
+専用counterは、空き不足で再循環をやめた数の`recirc_drop_packets`だけである。
 
 計数位置と意味:
 
@@ -30,6 +30,8 @@ Recirculation（`0x080`）に専用counterはない。再循環したframeはing
 - egress packet: Atomic Multicast controllerのcommit。全宛先のTX storeへの格納が完了したとき、宛先portごとに1回
 - egress byte: 同じcommitで、格納中に`popcount(TKEEP)`を積算したframe長を加算。P4処理後の長さで、FCSとMACのpaddingは含まない
 - P4 drop: P4が指定した`egress_port == 9'h000`のframe先頭accepted beatでframeごとに1回
+- Recirc drop: 再循環が必要なframeの先頭を見た時点で、Recirc storeに空きbankがないときに、frameごとに1回。ほかの宛先への
+  転送の有無によらない。`recirc_count=254`での終了は含めない。その後に残りの宛先がabortしても、取り消さない
 
 ingressは「P4Fab fabricが受理したframe」、egressは「TX storeへ確定したframe」を数える。MACやLinuxでの送受信完了数ではない。
 
@@ -37,7 +39,7 @@ ingressは「P4Fab fabricが受理したframe」、egressは「TX storeへ確定
   CPU portでは、`eth2`の送信frame数とCPU/GEM2の`ingress_packets`の差で確認できる。
 - 途中でabortしたframeはegressに計数されない。
 - zero以外のmaskで有効な宛先が無くなったframe（予約bitだけのmask、停止中のGEMだけを指定したmaskなど）は、
-  破棄されるが`p4_drop_packets`へは含めない。
+  破棄されるが`p4_drop_packets`へは含めない。Recirculationだけを指定して空きがなかったframeは`recirc_drop_packets`だけに入る。
 
 ## SNAPSHOTとCLEAR
 
@@ -70,8 +72,8 @@ statistics local map:
 ```text
 0x000 CONTROL
 0x004 reserved
-0x008 reserved
-0x00c reserved
+0x008 recirc_drop_packets LOW
+0x00c recirc_drop_packets HIGH
 0x010 p4_drop_packets LOW
 0x014 p4_drop_packets HIGH
 0x018 reserved future p4_drop_bytes LOW
@@ -99,7 +101,7 @@ port `p`のbaseは`0x020 + p * 0x20`である。
 reserved/undefined readは0、writeはno-op、responseはOKAYである。shadowはsoftwareが次のSNAPSHOTを
 行うまで固定なので、LOW/HIGHを順番に読めばよくhigh-low-high retryは不要である。
 
-現行5ポートで20個のport counterとglobal drop 1個、合計21個を実装する。statistics種類が
+現行5ポートで20個のport counterとglobal drop 2個、合計22個を実装する。statistics種類が
 compact mapへ収まらなくなった場合は、既存ABIを壊さず別のextended bankを追加する。
 
 ## Clock、AXI、reset
@@ -159,6 +161,7 @@ Port CPU/GEM2 port_mask=0x100
   egress_bytes     2560
 Global
   p4_drop_packets  0
+  recirc_drop_packets 0
 ```
 
 ## Build/package identity
@@ -169,12 +172,17 @@ AArch64 toolには同じsource identityを埋め込む。
 
 5ポートpackagerは次を検証してからpackageを作成する。
 
-- ABI version `five-port-v1`
-- port count 5、counter count 21
+- ABI version `five-port-v2`
+- port count 5、counter count 22
 - 全slot/label/fabric ID/register base
-- CONTROL/drop/stride offset
+- CONTROL/drop/Recirc drop/stride offset
 - executableに埋め込まれたsource identity
 - executable SHA-256
 - runtime manifestのendpoint countとstatistics slot mapping
+- bitstreamが、このsourceの統計RTLから作られたこと（`reports/statistics_rtl_identity.txt`）
+
+`five-port-v1`（RC5.2まで。21 counter）との違いは、`0x008`／`0x00c`の`recirc_drop_packets`だけである。既存counterのoffset、
+意味、SNAPSHOT、CLEARは変わらない。v1のbitstreamでは`0x008`／`0x00c`は常に0と読めるので、**v2の`p4fab-stats`をv1のbitstreamに
+使うと「dropなし」と区別できない**。packageに入っている`p4fab-stats`を使うこと。
 
 `SHA256SUMS`が一致するだけ、またはmanifestに`endpoint_count=5`があるだけではPASSとしない。

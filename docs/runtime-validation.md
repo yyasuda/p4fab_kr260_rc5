@@ -79,7 +79,7 @@ sudo "$HOME/p4fab-runtime/current/p4fab-stats" -n show
 drainを待って`show`または`-c show`する。
 
 `scripts/verify_runtime_statistics.sh RUNTIME_DIRECTORY`はpackageの`SHA256SUMS`、
-tool/metadata identity、5ポートmapping、21-counter ABI、runtime manifestをまとめて検証する。
+tool/metadata identity、5ポートmapping、22-counter ABI、runtime manifestをまとめて検証する。
 
 ## Generated table configuration
 

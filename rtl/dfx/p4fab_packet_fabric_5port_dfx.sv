@@ -224,12 +224,12 @@ module p4fab_packet_fabric_5port_dfx #(
     .ingress_packet_length(ingress_packet_length),
     .egress_tvalid(m_axis_tvalid), .egress_tready(m_axis_tready),
     .egress_tlast(m_axis_tlast), .egress_tkeep(m_axis_tkeep),
-    .p4_drop_pulse(p4_drop_pulse),
+    .p4_drop_pulse(p4_drop_pulse), .recirc_drop_pulse(1'b0),
     .ingress_packets(live_ingress_packets),
     .ingress_bytes(live_ingress_bytes),
     .egress_packets(live_egress_packets),
     .egress_bytes(live_egress_bytes),
-    .p4_drop_packets(live_p4_drop_packets));
+    .p4_drop_packets(live_p4_drop_packets), .recirc_drop_packets());
 
   p4fab_counter_snapshot #(.NUM_PORTS(5)) counter_snapshot_inst (
     .clk(aclk), .aresetn(aresetn), .snapshot(snapshot_pulse),
@@ -237,12 +237,12 @@ module p4fab_packet_fabric_5port_dfx #(
     .live_ingress_bytes(live_ingress_bytes),
     .live_egress_packets(live_egress_packets),
     .live_egress_bytes(live_egress_bytes),
-    .live_p4_drop_packets(live_p4_drop_packets),
+    .live_p4_drop_packets(live_p4_drop_packets), .live_recirc_drop_packets(64'd0),
     .shadow_ingress_packets(shadow_ingress_packets),
     .shadow_ingress_bytes(shadow_ingress_bytes),
     .shadow_egress_packets(shadow_egress_packets),
     .shadow_egress_bytes(shadow_egress_bytes),
-    .shadow_p4_drop_packets(shadow_p4_drop_packets));
+    .shadow_p4_drop_packets(shadow_p4_drop_packets), .shadow_recirc_drop_packets());
 
   p4fab_statistics_axil #(.NUM_PORTS(5), .ADDR_WIDTH(12)) statistics_axil_inst (
     .clk(aclk), .aresetn(stats_axi_aresetn),
@@ -259,6 +259,6 @@ module p4fab_packet_fabric_5port_dfx #(
     .shadow_ingress_bytes(shadow_ingress_bytes),
     .shadow_egress_packets(shadow_egress_packets),
     .shadow_egress_bytes(shadow_egress_bytes),
-    .shadow_p4_drop_packets(shadow_p4_drop_packets),
+    .shadow_p4_drop_packets(shadow_p4_drop_packets), .shadow_recirc_drop_packets(64'd0),
     .snapshot_pulse(snapshot_pulse), .clear_pulse(clear_pulse));
 endmodule

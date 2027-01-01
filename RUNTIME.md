@@ -15,7 +15,7 @@ FPGA runtime packageはGitHub Releaseで配布せず、利用者が`make runtime
 | Recirculation | `0x080` | — |
 | CPU/GEM2 | `0x100` | 2 |
 
-P4の`ingress_port`は9-bit one-hot、`egress_port`は9-bit bitmask（仕様は`P4FAB_SPEC.md` §2）。Statistics slotの順序は`statistics-abi.env`（`five-port-v1`）に従う。
+P4の`ingress_port`は9-bit one-hot、`egress_port`は9-bit bitmask（仕様は`P4FAB_SPEC.md` §2）。Statistics slotの順序は`statistics-abi.env`（`five-port-v2`）に従う。
 
 GEM0/GEM1はDATAPATH role、GEM2は通常macb。PAUSE初期値は`quantum=64 / refresh=1638 / XOFF=8 / XON=4`。
 
@@ -43,23 +43,24 @@ QSPI、production boot設定を変更しない。kernel/role/management pathが�
 make install TARGET_HOST=<usb-management-host> TARGET_USER=ubuntu MGMT_IFACE=<kr260-usb-management-interface>
 ```
 
-manifest format 5、endpoint count 5、firmware hash、generation、FIT configuration、Linux compatibilityをload前に検証する。同じpackage IDで内容が異なるpackageは拒否する。Package生成時には`statistics-abi.env`と実際に収容する`p4fab-stats`のsource identity、SHA-256、5ポートmapping、21-counter ABIも照合し、不一致をfail-fastで拒否する。
+manifest format 5、endpoint count 5、firmware hash、generation、FIT configuration、Linux compatibilityをload前に検証する。同じpackage IDで内容が異なるpackageは拒否する。Package生成時には`statistics-abi.env`と実際に収容する`p4fab-stats`のsource identity、SHA-256、5ポートmapping、22-counter ABIも照合し、不一致をfail-fastで拒否する。bitstreamが、このsourceの統計RTLから作られたことも照合する（`scripts/statistics_rtl_identity.sh`）。以前のbuild treeのbitstreamはpackageにできない。
 
 ## P4 tableとstatistics
 
 `table_reset`、generated APIによるInsert/GetByKey/Deleteを使う。raw MMIO table programmingは行わない。
 
-`p4fab-stats`は次の21個の64-bit counterを扱う。
+`p4fab-stats`は次の22個の64-bit counterを扱う。
 
 - 5ポートそれぞれの`ingress_packets`、`ingress_bytes`、`egress_packets`、`egress_bytes`：20個
 - `p4_drop_packets`：1個
+- `recirc_drop_packets`：1個。Recirc storeに空きがなく、再循環をやめたframeの数（`P4FAB_SPEC.md` §4.3）
 
 表示はJ10A `0x001`、J10B `0x002`、J10C/GEM1 `0x004`、J10D/GEM0 `0x008`、CPU/GEM2 `0x100`の順で、見出しに`port_mask`を示す。
 
 runtime導入後は次のパスから実行する。
 
 ```bash
-# 現在値をSNAPSHOTし、固定shadowから21 counterを表示
+# 現在値をSNAPSHOTし、固定shadowから22 counterを表示
 sudo "$HOME/p4fab-runtime/current/p4fab-stats" show
 
 # live counterをclear（shadowの表示値は変更しない）

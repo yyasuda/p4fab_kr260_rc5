@@ -30,6 +30,7 @@ module p4fab_statistics_axil #(
   input  logic [NUM_PORTS*64-1:0]     shadow_egress_packets,
   input  logic [NUM_PORTS*64-1:0]     shadow_egress_bytes,
   input  logic [63:0]                 shadow_p4_drop_packets,
+  input  logic [63:0]                 shadow_recirc_drop_packets,
 
   output logic                        snapshot_pulse,
   output logic                        clear_pulse
@@ -84,6 +85,8 @@ module p4fab_statistics_axil #(
         endcase
       end
       case (addr)
+        12'h008: read_register = shadow_recirc_drop_packets[31:0];
+        12'h00c: read_register = shadow_recirc_drop_packets[63:32];
         12'h010: read_register = shadow_p4_drop_packets[31:0];
         12'h014: read_register = shadow_p4_drop_packets[63:32];
         default: ;

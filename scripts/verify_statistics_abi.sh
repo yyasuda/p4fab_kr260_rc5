@@ -30,11 +30,12 @@ expect() {
   }
 }
 
-expect statistics_abi_version five-port-v1
+expect statistics_abi_version five-port-v2
 expect statistics_port_count 5
-expect statistics_counter_count 21
+expect statistics_counter_count 22
 expect statistics_control_offset 0x000
 expect statistics_drop_packets_offset 0x010
+expect statistics_recirc_drop_packets_offset 0x008
 expect statistics_port_stride 0x020
 expect statistics_port_0 J10B,0,0,0x020
 expect statistics_port_1 J10A,1,1,0x040

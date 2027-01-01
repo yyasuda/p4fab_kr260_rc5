@@ -29,6 +29,8 @@ int p4fab_stats_write_abi(FILE *stream)
     fprintf(stream, "statistics_control_offset=0x%03x\n", P4FAB_STATS_CONTROL);
     fprintf(stream, "statistics_drop_packets_offset=0x%03x\n",
             P4FAB_STATS_DROP_PACKETS_LOW);
+    fprintf(stream, "statistics_recirc_drop_packets_offset=0x%03x\n",
+            P4FAB_STATS_RECIRC_DROP_PACKETS_LOW);
     fprintf(stream, "statistics_port_stride=0x%03x\n", P4FAB_STATS_PORT_STRIDE);
     for (p = 0; p < P4FAB_STATS_PORT_COUNT; p++)
         fprintf(stream, "statistics_port_%u=%s,%u,%u,0x%03x\n", p,
@@ -100,7 +102,7 @@ int p4fab_stats_execute(const struct p4fab_stats_request *request,
         "ingress_packets", "ingress_bytes", "egress_packets", "egress_bytes"
     };
     uint64_t values[P4FAB_STATS_PORT_COUNT][P4FAB_STATS_COUNTERS_PER_PORT];
-    uint64_t drop_packets;
+    uint64_t drop_packets, recirc_drop_packets;
     uint32_t p, i, command;
 
     if (!request || !io || !io->read32 || !io->write32 || !output ||
@@ -127,8 +129,12 @@ int p4fab_stats_execute(const struct p4fab_stats_request *request,
             fprintf(output, "  %-16s %" PRIu64 "\n", labels[i],
                     values[display->slot][i]);
     }
-    if (!read64(io, P4FAB_STATS_DROP_PACKETS_LOW, &drop_packets)) return -1;
+    if (!read64(io, P4FAB_STATS_DROP_PACKETS_LOW, &drop_packets) ||
+        !read64(io, P4FAB_STATS_RECIRC_DROP_PACKETS_LOW, &recirc_drop_packets))
+        return -1;
     fprintf(output, "Global\n  %-16s %" PRIu64 "\n",
             "p4_drop_packets", drop_packets);
+    fprintf(output, "  %-16s %" PRIu64 "\n",
+            "recirc_drop_packets", recirc_drop_packets);
     return 0;
 }

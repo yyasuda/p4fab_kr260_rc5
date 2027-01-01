@@ -27,6 +27,7 @@ get_one() {
 manifest="$runtime/runtime-manifest"
 metadata="$runtime/statistics-abi.env"
 for key in statistics_abi_version statistics_port_count statistics_counter_count \
+           statistics_recirc_drop_packets_offset \
            statistics_source_identity statistics_executable_sha256; do
   [[ $(get_one "$manifest" "$key") == $(get_one "$metadata" "$key") ]] || {
     echo "runtime statistics metadata mismatch: $key" >&2

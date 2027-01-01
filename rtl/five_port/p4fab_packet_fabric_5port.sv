@@ -104,15 +104,15 @@ module p4fab_packet_fabric_5port #(
   logic [79:0] ingress_packet_length;
   logic [319:0] live_ingress_packets, live_ingress_bytes;
   logic [319:0] live_egress_packets, live_egress_bytes;
-  logic [63:0] live_p4_drop_packets;
+  logic [63:0] live_p4_drop_packets, live_recirc_drop_packets;
   logic [4:0] egress_commit_vector;
   logic [5:0] atomic_commit_vector;
 
   logic [15:0] egress_commit_bytes;
-  logic atomic_abort_pulse, effective_drop_pulse;
+  logic atomic_abort_pulse, effective_drop_pulse, recirc_drop_pulse;
   logic [319:0] shadow_ingress_packets, shadow_ingress_bytes;
   logic [319:0] shadow_egress_packets, shadow_egress_bytes;
-  logic [63:0] shadow_p4_drop_packets;
+  logic [63:0] shadow_p4_drop_packets, shadow_recirc_drop_packets;
 
   assign reserved_destination_error = invalid_egress_pulse;
   assign m_axis_tuser_ingress_port = 10'b0;
@@ -206,7 +206,8 @@ module p4fab_packet_fabric_5port #(
     .mc_capture_complete({recirc_complete,tx_mc_capture_complete}),.mc_capture_error({recirc_error,tx_mc_capture_error}),
     .commit_vector(atomic_commit_vector),.commit_frame_bytes(egress_commit_bytes),
     .recirc_count_next(),
-    .atomic_abort_pulse(atomic_abort_pulse),.effective_drop_pulse(effective_drop_pulse));
+    .atomic_abort_pulse(atomic_abort_pulse),.effective_drop_pulse(effective_drop_pulse),
+    .recirc_drop_pulse(recirc_drop_pulse));
   assign egress_commit_vector = atomic_commit_vector[4:0];
 
   (* keep_hierarchy = "yes" *) p4fab_recirc_frame_store_32 recirc_store_inst (
@@ -226,11 +227,13 @@ module p4fab_packet_fabric_5port #(
     .egress_commit_valid(egress_commit_vector),
     .egress_commit_bytes(egress_commit_bytes),
     .p4_drop_pulse(p4_drop_pulse),
+    .recirc_drop_pulse(recirc_drop_pulse),
     .ingress_packets(live_ingress_packets),
     .ingress_bytes(live_ingress_bytes),
     .egress_packets(live_egress_packets),
     .egress_bytes(live_egress_bytes),
-    .p4_drop_packets(live_p4_drop_packets));
+    .p4_drop_packets(live_p4_drop_packets),
+    .recirc_drop_packets(live_recirc_drop_packets));
 
   p4fab_counter_snapshot #(.NUM_PORTS(5)) counter_snapshot_inst (
     .clk(aclk), .aresetn(aresetn), .snapshot(snapshot_pulse),
@@ -239,11 +242,13 @@ module p4fab_packet_fabric_5port #(
     .live_egress_packets(live_egress_packets),
     .live_egress_bytes(live_egress_bytes),
     .live_p4_drop_packets(live_p4_drop_packets),
+    .live_recirc_drop_packets(live_recirc_drop_packets),
     .shadow_ingress_packets(shadow_ingress_packets),
     .shadow_ingress_bytes(shadow_ingress_bytes),
     .shadow_egress_packets(shadow_egress_packets),
     .shadow_egress_bytes(shadow_egress_bytes),
-    .shadow_p4_drop_packets(shadow_p4_drop_packets));
+    .shadow_p4_drop_packets(shadow_p4_drop_packets),
+    .shadow_recirc_drop_packets(shadow_recirc_drop_packets));
 
   p4fab_statistics_axil #(.NUM_PORTS(5), .ADDR_WIDTH(12)) statistics_axil_inst (
     .clk(aclk), .aresetn(stats_axi_aresetn),
@@ -261,5 +266,6 @@ module p4fab_packet_fabric_5port #(
     .shadow_egress_packets(shadow_egress_packets),
     .shadow_egress_bytes(shadow_egress_bytes),
     .shadow_p4_drop_packets(shadow_p4_drop_packets),
+    .shadow_recirc_drop_packets(shadow_recirc_drop_packets),
     .snapshot_pulse(snapshot_pulse), .clear_pulse(clear_pulse));
 endmodule

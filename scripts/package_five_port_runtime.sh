@@ -88,6 +88,8 @@ fi
 stats_verification=$(mktemp)
 trap 'rm -f -- "$stats_verification"' EXIT INT TERM HUP
 "$project_root/scripts/verify_statistics_abi.sh" "$stats" "$stats_abi" "$stats_verification" >/dev/null
+# The bitstream must come from the statistics RTL of this source, not from an older build.
+"$project_root/scripts/statistics_rtl_identity.sh" verify "$project_root" "$bit" "$build_dir/reports/statistics_rtl_identity.txt" >/dev/null
 "$project_root/linux-platform/scripts/verify-hardware-abi.sh" "$hardware_abi" "$build_dir/hardware-abi-verification.txt" >/dev/null
 "$project_root/scripts/check_platform_compatibility.sh" >/dev/null
 "$project_root/scripts/verify_fpga_abi.py" "$xsa" "$hardware_abi" "$project_root/linux-platform/manifests/csr-register-layout.tsv" \
@@ -208,12 +210,13 @@ cat >> "$out_dir/runtime-manifest" <<EOF
 pl_generation=$generation
 hardware_abi=$hardware_abi_name
 hardware_abi_descriptor_sha256=$hardware_abi_sha
-statistics_abi_version=five-port-v1
+statistics_abi_version=five-port-v2
 statistics_abi_descriptor_sha256=$statistics_abi_sha
 statistics_source_identity=$statistics_source_identity
 statistics_executable_sha256=$statistics_executable_sha
 statistics_port_count=5
-statistics_counter_count=21
+statistics_counter_count=22
+statistics_recirc_drop_packets_offset=0x008
 csr_abi=dual-gem-datapath-v1
 p4_generation_identity=$p4_sha
 p4_input_identity=$p4_input_identity

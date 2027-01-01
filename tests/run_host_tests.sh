@@ -18,6 +18,7 @@ t autoload "$r/scripts/test_autoload.sh" "$r"
 t install_host "$r/scripts/test_install_host_mgmt_iface.sh" "$r"
 t generation "$r/scripts/test_lifecycle_generation_compare.sh" "$r"
 t statistics make -s -C "$r" host-stats-test BUILD_DIR="$w/stats"
+t statistics_abi "$r/scripts/test_statistics_abi.sh" "$r"
 [[ ${PLATFORM_REPO:-} ]] || not_run "comparison with the platform repository (PLATFORM_REPO)"
 if [[ ${RUNTIME_PACKAGE:-} ]]; then
   t package_identity "$r/scripts/test_runtime_package_identity.sh" "$RUNTIME_PACKAGE"

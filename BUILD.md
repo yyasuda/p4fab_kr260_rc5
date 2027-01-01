@@ -84,7 +84,7 @@ runtime転送・P4Runtime Shell接続は、[RUNTIME_BUILD_PROCEDURE.md](RUNTIME_
 
 Generation IDは手動指定を維持する。P4 identityから自動生成するstamp/guardは実装していない。
 
-高コストbuildを開始せず依存関係を確認する場合は`make -n runtime`と`make five-port-dependency-test`を使用する。`make statistics-tools`はAArch64 toolとABI metadataを生成し、`make host-stats-test`は5ポート・21-counter ABIをhost nativeで検証する。
+高コストbuildを開始せず依存関係を確認する場合は`make -n runtime`と`make five-port-dependency-test`を使用する。`make statistics-tools`はAArch64 toolとABI metadataを生成し、`make host-stats-test`は5ポート・22-counter ABIをhost nativeで検証する。
 
 ## Signoff
 

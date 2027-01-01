@@ -21,12 +21,14 @@ module p4fab_live_counters #(
   input  logic [15:0]                 egress_commit_bytes,
 
   input  logic                        p4_drop_pulse,
+  input  logic                        recirc_drop_pulse,
 
   output logic [NUM_PORTS*64-1:0]     ingress_packets,
   output logic [NUM_PORTS*64-1:0]     ingress_bytes,
   output logic [NUM_PORTS*64-1:0]     egress_packets,
   output logic [NUM_PORTS*64-1:0]     egress_bytes,
-  output logic [63:0]                 p4_drop_packets
+  output logic [63:0]                 p4_drop_packets,
+  output logic [63:0]                 recirc_drop_packets
 );
   logic [63:0] egress_frame_bytes [0:NUM_PORTS-1];
 
@@ -41,6 +43,7 @@ module p4fab_live_counters #(
       egress_packets  <= '0;
       egress_bytes    <= '0;
       p4_drop_packets <= '0;
+      recirc_drop_packets <= '0;
       for (int p = 0; p < NUM_PORTS; p++)
         egress_frame_bytes[p] <= '0;
     end else if (clear) begin
@@ -49,6 +52,7 @@ module p4fab_live_counters #(
       egress_packets  <= '0;
       egress_bytes    <= '0;
       p4_drop_packets <= '0;
+      recirc_drop_packets <= '0;
       for (int p = 0; p < NUM_PORTS; p++)
         egress_frame_bytes[p] <= '0;
     end else begin
@@ -80,6 +84,8 @@ module p4fab_live_counters #(
 
       if (p4_drop_pulse)
         p4_drop_packets <= p4_drop_packets + 64'd1;
+      if (recirc_drop_pulse)
+        recirc_drop_packets <= recirc_drop_packets + 64'd1;
     end
   end
 endmodule
