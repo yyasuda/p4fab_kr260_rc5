@@ -1,8 +1,8 @@
 # P4Fab KR260 RC5.2（非DFX）
 
-（このリポジトリは AI 支援によって作成されたもので、今後の AI coding のために AI が読むことを想定して作られています。人間にとって読みやすい形の資料は別途作成する予定です）
+（このリポジトリは AI 支援によって作成されたもので、今後の AI coding のために AI が読むことを想定して作られています。[P4Fab/FPGA Overview](https://hackmd.io/@yyasuda/HytjXe4fmg) に人間にとって読みやすい形の概説があります。）
 
-P4Fabの構築は2段階です。このrepositoryは2段階目です。
+P4Fabの構築は2つのステップに分かれています。このrepositoryは2段階目にあたります。
 
 | 段階 | Repository | 内容 |
 |---|---|---|
