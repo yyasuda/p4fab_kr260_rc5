@@ -1,8 +1,8 @@
-# Known limitations（RC5.2、非DFX）
+# Known limitations（RC5.3、非DFX）
 
 ## 検証していない項目
 
-RC5.2の実機試験（2026-12-28）は代表条件の試験である。次の項目は確認していない。
+RC5.3の実機試験（2027-01-01）は、Recirculationと既存機能の代表条件の試験である。Linux platformはRC5.2と同じなので、導入と起動の試験は繰り返していない。次の項目は確認していない。
 
 | 項目 | 状態 |
 |---|---|
@@ -15,21 +15,28 @@ RC5.2の実機試験（2026-12-28）は代表条件の試験である。次の�
 | PL内部へのbackpressure伝播 | INCONCLUSIVE（直接観測できない） |
 | LPM、Ternary、Optional | RC5の実機結果を継承（Serverのsourceは同じ） |
 | Range（TCAM） | RC5より前のServerで64件を確認。RC5以降では再試験していない |
-| 有限・無制限Recirculation、Register、Counterの詳細試験 | RC5.1の実機結果を継承（`bit.bin`とServerのsourceは同じ） |
+| Register、Counterの詳細試験 | RC5.1の実機結果を継承（P4とServerのsourceは同じ） |
+| RC5.3での電源を入れ直した起動、自動load | 未確認。RC5.2では確認済み |
 | 自動更新を有効にした長期運用 | 未確認 |
 | DFX | RC5.xの検証範囲外 |
 
 標準Ubuntu（P4Fabの導入前）の起動が、21回中1回、途中で止まったことがある。原因は分かっていない。復旧方法は1段階目の`docs/RECOVERY.md`にある。
 
-## 複数frameの同時Recirculationによる転送停止
+## Recirculation
 
-複数のframeを同時に再循環（egress maskのbit 7、`0x080`）させると、**全portの転送が停止することがある**。原因は調査中である。
+- **無損失は保証しない。** 再循環用のbuffer（Recirc store）は3 bankだけの小さなものである。空きがなければ、待たずに再循環をやめる。ほかに有効な宛先があれば、そこへの転送は続ける。Recirculationだけを指定したframeは破棄する（`P4FAB_SPEC.md` §4.3）。
+- 空き不足によるdropが起きないのは、装置全体で再循環中のframeが常に2個以下のときだけである。3個以上では、多くがdropになり得る。同時に再循環する数は、P4またはcontrol planeで管理する。
+- dropした数は`recirc_drop_packets`で分かる。どのframeがdropしたかは記録しない。
+- 宛先がRecirculationだけのframeは、最後まで再循環したことを外部portから観測できない。実機では、転送が停止しないこととdrop数だけを確かめた。
+- Recirc storeは、格納した順ではなくbank番号の小さい順に再投入する。再循環中のframeの順序が入れ替わることがある。特定のframeが長く待たされる可能性は、評価していない。
 
-- 標準の`p4/main.p4`で、128 byteのframe 4個を間隔を空けずに送り、mask `0x082`（J10BとRecirculation）で再循環させたときに、停止を確認した。同じ条件の1、2、3個では停止しなかった（各1回の試験）。
-- 発生する条件は、frame長やほかのtrafficにも依存する可能性がある。**安全に同時再循環できるframe数は確定していない。** 3個以下なら安全という意味ではない。
-- 停止中も、P4Runtime Server、FPGA Manager、GEMの状態は正常に見える。時間をおいても回復しなかった。
-- FPGAを標準手順で再loadすると復旧することを確認した（`RUNTIME.md`）。
-- 再循環するframeが同時に1個だけの試験では、この停止は起きていない。再循環を使わない転送での発生は確認していない。
+### RC5.2までの転送停止（RC5.3で対策済み）
+
+RC5.2では、複数のframeを同時に再循環させると、**全portの転送が停止することがある**。標準の`p4/main.p4`で、128 byteのframe 4個をmask `0x082`で再循環させたときに、実機で確認した。停止中もP4Runtime Server、FPGA Manager、GEMの状態は正常に見え、FPGAの再loadで復旧する。
+
+原因は、Recirc storeの空きを待つframeが、空きを作るための再投入を妨げる循環待ちである。RC5.3では空きを待たないようにした。同じ条件を含む実機試験で、停止は起きていない（[docs/validation/rc5.3/](docs/validation/rc5.3/README.md)）。**RC5.2を使っている場合は、RC5.3へ入れ替えること。** 作成済みのRC5.2のpackageは直らない。
+
+この対策が除くのは、Recirc storeの空き待ちによる停止である。system全体に、ほかの原因による停止がないことを保証するものではない。
 
 ## VNP4 Hardware Evaluation license
 
@@ -45,7 +52,7 @@ RC5.2の実機試験（2026-12-28）は代表条件の試験である。次の�
 
 ## RC5・RC5.1のpackage
 
-packageの中の`p4fab-load`と`load.sh`を直接実行すると、合わないFPGAがloadされることがある。**実行しないこと。** RC5.2では直したが、作成済みの古いpackageは直らない。詳細は[docs/RELEASE_NOTES_RC5.2.md](docs/RELEASE_NOTES_RC5.2.md)。
+packageの中の`p4fab-load`と`load.sh`を直接実行すると、合わないFPGAがloadされることがある。**実行しないこと。** RC5.2以降では直したが、作成済みの古いpackageは直らない。詳細は[docs/RELEASE_NOTES_RC5.2.md](docs/RELEASE_NOTES_RC5.2.md)。
 
 ## 機能
 

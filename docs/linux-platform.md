@@ -10,6 +10,8 @@ Linux platformは、別のrepository `p4fab_kr260_rc5_platform`（1段階目）�
   - `linux-platform/manifests/csr-register-layout.tsv`
 - 必要なplatformのversion、kernel名、build番号、写しのSHA-256は`config/platform-compatibility.env`にあります。
 
+RC5.3は、RC5.2と同じplatform（version `rc5.2`）を使います。`platform_version`はplatformのversionで、本repositoryのversionではありません。
+
 本repositoryのbuildに、1段階目のcloneやbuild directoryは要りません。
 
 `kernel_build_id`、`platform_id`、initramfsやFITのSHA-256は、build、KR260、initrdごとに変わります。このため、packageの条件には**使いません**。同じsourceから作ったplatformなら、作り直しても、別のKR260のinitrdで作っても、同じruntime packageを使えます。動作中のkernelが導入済みplatformのbuildと同じかどうかは、KR260の`check-platform.py`が確かめます。
@@ -24,7 +26,7 @@ Linux platformは、別のrepository `p4fab_kr260_rc5_platform`（1段階目）�
 | package作成時、KR260への転送前 | packageのABI、必要なplatformのversion・kernel・CSR配置、package revision | `scripts/verify_platform_contract.py build` |
 | KR260で変更を始める前 | 導入済みplatformのABI・version・kernelと、動作中のsystem | `scripts/verify_platform_contract.py install`（標準loaderが実行） |
 
-RC5・RC5.1のpackageには、必要なplatformの情報がないため拒否します。RC5.2のpackageをRC5.1のLinuxへ入れることもできません。どちらもServer停止、PREPARE、FPGAのloadより前に止まります。
+RC5・RC5.1のpackageには、必要なplatformの情報がないため拒否します。RC5.2以降のpackageをRC5.1のLinuxへ入れることもできません。どちらもServer停止、PREPARE、FPGAのloadより前に止まります。
 
 ## 導入手順
 

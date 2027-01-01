@@ -1,4 +1,4 @@
-# Runtime標準手順（RC5.2、非DFX）
+# Runtime標準手順（RC5.3、非DFX）
 
 P4 sourceからKR260へのinstallまでの標準手順である。順序は次のとおり。
 
@@ -165,7 +165,7 @@ make runtime                                   # FIVE_PORT_RUNTIME_PACKAGE_PASS
 
 package IDは5つの入力（bitstream、P4Info、`main.json`、TargetConfig、hardware ABI）だけで決まる。同じ入力から作り直すと、helperなどが変わっていてもIDは同じになり、旧packageが入っているKR260では`p4fab-load`が拒否する。この場合は、`P4FAB_PACKAGE_REVISION=11`のようにrevisionを上げて作り直す。
 
-RC5.2のrevisionは10から始める（既定値10。10未満ではpackageを作れない）。RC5・RC5.1は1を使っており、FPGAの入力が同じでもRC5.2のpackageとIDが重ならないようにするためである。
+RC5.2以降のrevisionは10から始める（既定値10。10未満ではpackageを作れない）。RC5・RC5.1は1を使っており、FPGAの入力が同じでもIDが重ならないようにするためである。
 
 packageは`<BUILD_DIR>/five-port/runtime/release`に出力される。次のbuildで上書きされないよう、別の場所へcopyして保全する。
 Stage BのPASSは、packageの生成と整合性の判定である。driver初期化や実機機能のPASSではない。

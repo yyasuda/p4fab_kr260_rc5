@@ -1,7 +1,7 @@
 # P4Runtime development
 
-このdirectoryはP4Fab KR260向けP4Runtime Server開発の入口である。RC5.2（非DFX）のServerは
-固定upstreamへpatch 0001〜0027を適用し、Stage Aで生成したVNP4 driverを静的linkしてAArch64向けにbuildする（検証済みの識別値は`../docs/validation/rc5.2/`）。
+このdirectoryはP4Fab KR260向けP4Runtime Server開発の入口である。RC5.3（非DFX）のServerはRC5.2と同じで、
+固定upstreamへpatch 0001〜0027を適用し、Stage Aで生成したVNP4 driverを静的linkしてAArch64向けにbuildする（検証済みの識別値は`../docs/validation/rc5.3/`）。
 
 ## Directory roles
 

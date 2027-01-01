@@ -1,8 +1,8 @@
-# 5ポートP4Fab build手順（RC5.2、非DFX）
+# 5ポートP4Fab build手順（RC5.3、非DFX）
 
 ## Baseline
 
-正式なsource baselineはこのtree、generationは`0x085E0001`、hardware ABIは`p4fab-kr260-five-port-mask9-nondfx-1mib-v1`である。検証済みの識別値は[docs/validation/rc5.2/](docs/validation/rc5.2/README.md)にある。
+正式なsource baselineはこのtree、generationは`0x085E0001`、hardware ABIは`p4fab-kr260-five-port-mask9-nondfx-1mib-v1`である。検証済みの識別値は[docs/validation/rc5.3/](docs/validation/rc5.3/README.md)にある。
 Generation IDはLinux runtimeとPL control ABIの互換性確認用に手動指定する。P4 source固有IDではなく、異なるP4 sourceへ同じ値を再利用しないことはrelease運用上の責任である。
 
 ## 必要環境
@@ -70,6 +70,8 @@ runtime転送・P4Runtime Shell接続は、[RUNTIME_BUILD_PROCEDURE.md](RUNTIME_
 - Extern Table: 対象外
 - unknown mode: build停止
 
+P4の生成後、`scripts/check_p4_generation.sh`が生成結果を検査する。P4 metadataの外部幅が106 bitで、P4Fabが使う5 fieldがRTLの期待する位置にあることも確かめる（`scripts/check_p4_metadata_layout.py`）。どれか1つでも合わなければbuildは止まり、`generation-guard.txt`は作られない。RC5.2までは、この検査が失敗してもbuildが止まらなかった。
+
 生成XCI、`main.json`、P4Info、runtime configはGNU Make grouped targetとして同じP4生成recipeから作る。`provenance.env`のinput/compile/output hashをhardware buildとpackage時に再検証し、過去XCIへのfallbackを認めない。
 
 ## Incremental contract
@@ -81,6 +83,7 @@ runtime転送・P4Runtime Shell接続は、[RUNTIME_BUILD_PROCEDURE.md](RUNTIME_
 - output混在: `verify_p4_provenance.sh`または単一XCI guardで停止
 - statistics source変更: 5ポートtoolと`statistics-abi.env`を同じsource identityから再生成
 - statistics ABI不一致: package生成前のsemantic guardで停止
+- bitstreamが、このsourceの統計RTLから作られていない: package生成前に停止（`scripts/statistics_rtl_identity.sh`）。RC5.2までのbuild treeは使えないので、新しいdirectoryでStage Aから作る
 
 Generation IDは手動指定を維持する。P4 identityから自動生成するstamp/guardは実装していない。
 

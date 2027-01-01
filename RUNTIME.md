@@ -1,4 +1,4 @@
-# 5ポートP4Fab runtime手順（RC5.2、非DFX）
+# 5ポートP4Fab runtime手順（RC5.3、非DFX）
 
 Linux platform（1段階目、`p4fab_kr260_rc5_platform`）はkernel、modules、initramfs、DTB、boot FITを持ち、FPGA runtime package（本repository）はbit.bin、P4Info、table tools、statistics、lifecycle helperを持つ。両者は`config/platform-compatibility.env`とhardware ABIで対応付け、build時とinstall時に検査する。
 
@@ -106,9 +106,17 @@ grep -E '^(package_id|generation_id|source_commit)=' "$HOME/p4fab-runtime/curren
 
 自分でbuildしたpackageのIDは、release文書のIDと一致しない（`RELEASE.md`「identityと機能の同一性」）。installしたpackageのIDを記録しておくこと。
 
+## RC5.2からの入れ替えと、戻すとき
+
+RC5.3はRC5.2と同じLinux platform（version `rc5.2`）で動く。RC5.3のsourceで作ったpackageを、下記「標準install」で導入するだけでよい。BootFW、FIT、QSPI、Linux platformは更新しない。
+
+`p4fab-stats`はpackageに入っているので、一緒に入れ替わる。**古い`p4fab-stats`の写しを別に使わないこと。** 統計ABIが違う（`docs/statistics-abi.md`）。
+
+RC5.2のpackageへ戻すときも、標準installを使う。ただしRC5.2では、複数frameの同時再循環で全portの転送が止まることがある。自動loadを使っている場合は、入れ替えた後に`sudo p4fab-autoload automatic`を実行し直す（下記「自動load」の節）。
+
 ## RC5・RC5.1のpackage
 
-本repositoryのinstallerは、RC5・RC5.1のpackageを受け付けない。RC5.2のLinux platformとはkernelが違うためで、Server停止より前に止まる。同じ機能を使うときは、RC5.2のsourceでpackageを作り直す。
+本repositoryのinstallerは、RC5・RC5.1のpackageを受け付けない。1段階目のLinux platform（version `rc5.2`）とはkernelが違うためで、Server停止より前に止まる。同じ機能を使うときは、このrepositoryのsourceでpackageを作り直す。
 
 問題が起きたときの戻り先は標準Ubuntuである（1段階目の`docs/RECOVERY.md`）。RC5.1への復元は開発・検証環境だけで行い、完全な復元は保証しない（1段階目の`docs/MIGRATE_FROM_RC51.md`「戻すとき」）。
 
@@ -234,7 +242,7 @@ KR260で使うcommand:
 
 導入処理は、起動の約90秒後に始まる。4の中のplatform検査に時間がかかるので、FPGAのloadが始まるのはその後である。検証した環境では、起動の約135秒後だった（1回の測定。保証値ではない）。
 
-1. RC5.2のkernelであることを確認する。管理用USB Ethernetのlinkを最大60秒待つ。
+1. 1段階目のkernel（version `rc5.2`）であることを確認する。管理用USB Ethernetのlinkを最大60秒待つ。
 2. `current`、package、Server、YAMLが、設定の記録と一致することを確認する。packageは写しを作ってloadするので、標準loaderが、その写しと使うYAMLをもう一度、設定の値と比べる。
 3. 1段階目の`p4fab-kernel-log.service`で、起動時のkernel logを記録する。
 4. 標準loader（`install_runtime_remote.sh`）を実行する。**Hostからの標準installと同じfile、同じ順序**である: platform検査、load前提の確認、FPGA load、APPLY、REARM、audit、TableReset、Server起動。

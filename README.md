@@ -1,4 +1,4 @@
-# P4Fab KR260 RC5.2（非DFX）
+# P4Fab KR260 RC5.3（非DFX）
 
 （このリポジトリは AI 支援によって作成されたもので、今後の AI coding のために AI が読むことを想定して作られています。[P4Fab/FPGA Overview](https://hackmd.io/@yyasuda/HytjXe4fmg) に人間にとって読みやすい形の概説があります。）
 
@@ -13,15 +13,17 @@ P4Fabの構築は2つのステップに分かれています。このrepository�
 
 新品のKR260への導入と、RC5.1からの移行は、1段階目のrepositoryの`docs/INSTALL_NEW.md`と`docs/MIGRATE_FROM_RC51.md`に、最初から最後まで書いてあります。
 
-RC5.1からの変更は、Linux platformの分離、RC5.2専用のkernel名、互換性検査の追加、`~/p4fab-runtime`の自動作成、起動時の自動load（既定は無効）です。release notesは[docs/RELEASE_NOTES_RC5.2.md](docs/RELEASE_NOTES_RC5.2.md)にあります。RC5・RC5.1のpackageは使えません。FPGA、P4、P4Runtime Serverの機能は変えていません。
+**1段階目のtagは`rc5.2`、2段階目（このrepository）のtagは`rc5.3`を使います。** RC5.3で変わったのは2段階目だけです。1段階目の手順書に、2段階目を`--branch rc5.2`で取得するcommandがあれば、`rc5.3`に読み替えてください。
 
-> **RC5.xは非DFX版である。** DFX static/RM workflow（`DFX_DEVELOPMENT.md`、`scripts/dfx_*`）は参考としてtreeに残しているが、RC5.xでは使えない。RC5.2の配布内容と検証範囲は[RELEASE.md](RELEASE.md)を正本とする。公開しているのはRC5.2からで、以前の版のsource、tag、Releaseは公開していない。
+RC5.3は、複数のframeを同時に再循環（Recirculation）させると全portの転送が停止することがある、RC5.2の問題を直した版です。再循環用のbufferに空きがなければ、待たずに再循環をやめ、`recirc_drop_packets`で数えます。RC5.2を使っている場合は、FPGAのruntime packageを作り直して入れ替えます。Linux platformとBootFWの更新は要りません。変更点は[docs/RELEASE_NOTES_RC5.3.md](docs/RELEASE_NOTES_RC5.3.md)、RC5.1からRC5.2への変更点は[docs/RELEASE_NOTES_RC5.2.md](docs/RELEASE_NOTES_RC5.2.md)にあります。RC5・RC5.1のpackageは使えません。
+
+> **RC5.xは非DFX版である。** DFX static/RM workflow（`DFX_DEVELOPMENT.md`、`scripts/dfx_*`）は参考としてtreeに残しているが、RC5.xでは使えない。RC5.3の配布内容と検証範囲は[RELEASE.md](RELEASE.md)を正本とする。公開しているのはRC5.2からで、以前の版のsource、tag、Releaseは公開していない。
 
 AMD Kria KR260向けのVitis Networking P4（VNP4 2.5）対応5ポートEthernet switchである。P4Runtime Serverによるtable/Register/Counter制御、9-bit one-hot ingress / bitmask egress、Atomic Multicast、有限・無制限Recirculation、22個の64-bit statistics counter、IEEE 802.3x classic PAUSE、FPGA Managerによるvolatile runtime loadを提供する。
 
 ## P4Fab アーキテクチャ
 
-RC5系列（RC5.2を含む）に共通のハードウェアアーキテクチャを示す。
+RC5系列（RC5.3を含む）に共通のハードウェアアーキテクチャを示す。
 
 ![P4Fab KR260 RC5 architecture block diagram](docs/images/RC5_blocks.png)
 
@@ -57,7 +59,7 @@ WARNING: [xilinx.com:ip:vitis_net_p4:2.5-0] vitis_net_p4_core: License 'sdnet_p4
 
 1. [Prerequisites](docs/prerequisites.md)を完了する。
 2. repositoryと固定submoduleを取得する。
-3. 1段階目のrepository（`p4fab_kr260_rc5_platform`）でLinux platformを作り、KR260へ導入して起動する（[docs/linux-platform.md](docs/linux-platform.md)）。
+3. 1段階目のrepository（`p4fab_kr260_rc5_platform`、tag `rc5.2`）でLinux platformを作り、KR260へ導入して起動する（[docs/linux-platform.md](docs/linux-platform.md)）。
 4. Vivado 2026.1、VNP4 2.5、license、AArch64 cross toolchain、Rust 1.90.0、AArch64 QEMUを確認する。
 5. [RUNTIME_BUILD_PROCEDURE.md](RUNTIME_BUILD_PROCEDURE.md)に従い、Stage A → P4Runtime Server build（Stage Aのdriverを使用）→ TargetConfig生成（AArch64 QEMU）→ Stage Bでruntime packageを生成する。
 6. `make host-test`を実行する。入力を渡さない試験は`NOT RUN`と表示される。
@@ -72,7 +74,7 @@ WARNING: [xilinx.com:ip:vitis_net_p4:2.5-0] vitis_net_p4_core: License 'sdnet_p4
 8. 公式p4runtime-shell 0.0.6で`forwarding` tableを操作し（[p4runtime/client/README.md](p4runtime/client/README.md)）、`p4fab-stats`でstatisticsを確認する。
 
 ```bash
-git clone --recurse-submodules --branch rc5.2 https://github.com/yyasuda/p4fab_kr260_rc5.git
+git clone --recurse-submodules --branch rc5.3 https://github.com/yyasuda/p4fab_kr260_rc5.git
 cd p4fab_kr260_rc5
 git submodule status          # third_party/verilog-ethernet 77320a9471d19c7dd383914bc049e02d9f4f1ffb
 cp config/local.mk.example config/local.mk
@@ -110,13 +112,13 @@ sudo "$HOME/p4fab-runtime/current/p4fab-stats" clear
 
 ## Documentation
 
-- [RELEASE.md](RELEASE.md): RC5.2の配布内容、固定した依存、検証範囲、commitの関係
+- [RELEASE.md](RELEASE.md): RC5.3の配布内容、固定した依存、検証範囲、commitの関係
 - [BUILD.md](BUILD.md) / [RUNTIME_BUILD_PROCEDURE.md](RUNTIME_BUILD_PROCEDURE.md): 非DFX標準build（Stage A、TargetConfig、Stage B）
 - [RUNTIME.md](RUNTIME.md): 標準install、PL lifecycle、recovery
 - [P4FAB_SPEC.md](P4FAB_SPEC.md): port ID、metadata、Recirculation、timestamp、Register/Counter、table match type別の実機検証範囲
 - [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md): 実機検証の要約
 - [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md): 適用範囲と制約
-- [docs/validation/rc5.2/](docs/validation/rc5.2/): RC5.2の検証記録
+- [docs/validation/rc5.3/](docs/validation/rc5.3/) / [docs/validation/rc5.2/](docs/validation/rc5.2/): RC5.3、RC5.2の検証記録
 - [p4runtime/README.md](p4runtime/README.md): P4Runtime Server（patch 0001〜0027）
 - [docs/statistics-abi.md](docs/statistics-abi.md): 22 counterの配置と`p4fab-stats` CLI
 - [docs/gem-drivers.md](docs/gem-drivers.md): GEM0/GEM1専用driver

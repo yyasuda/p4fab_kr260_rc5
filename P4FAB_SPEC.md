@@ -449,6 +449,6 @@ LPM tableとして受理するのは、STCAM modeだけである。ほかのmode
 
 Server側の正式patch適用範囲はpatch 0001〜0027（`p4runtime/server/patches/`）。
 
-Recirculation（有限、無制限、Multicastとの同時動作）と、LPM、Ternary、Optionalは、patch 0001〜0027のServerで実機確認した。
+Recirculation（有限、無制限、Multicastとの同時動作）と、LPM、Ternary、Optionalは、patch 0001〜0027のServerで実機確認した。Recirculationの空き不足時のdrop（§4.3）は、RC5.3で実機確認した。
 Range（TCAM）はpatch 0027までのServerでは再試験しておらず、上表の64件はそれ以前の結果である。
-結果の要約と、RC5.2で再試験していない項目は[HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md)にある。
+結果の要約と、RC5.2とRC5.3で再試験していない項目は[HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md)にある。
