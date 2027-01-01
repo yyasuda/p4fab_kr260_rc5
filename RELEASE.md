@@ -52,7 +52,7 @@ Release assetは添付しない。GitHubが自動生成するsource archiveに�
 
 ## Source commitと検証済みbinary
 
-実機で検証したpackageとServerは、公開していない開発repositoryのcommit `cef7b05fabf966ddeab7b5a5c5caba250f097c95`（tree `f1b621523d55118ee33594bb1a746b0d0c285283`）から作った。tag `rc5.3`と、このcommitとの差は次のとおり。
+実機で検証したpackageとServerは、公開していない開発repositoryのcommit `ee1cffdae55cd7c6c2528535555553ae170e9deb`（tree `b711e4002e5ac12df4e56cbcad666c9c288e75c7`）から作った。tag `rc5.3`と、このcommitとの差は次のとおり。
 
 | 変更 | 生成物への影響 |
 |---|---|
