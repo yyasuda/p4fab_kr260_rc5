@@ -90,7 +90,7 @@ Server buildは、固定したupstream sourceと、`Cargo.lock`にあるcrateを
 - 完成品ができた後は、対応する`work-<id>/`を消してもよい（1つで数百MB）。
 - Vivado、Rust、QEMUなどのtool本体の中身は、入力に含めない。同じpathのtoolを入れ替えたときは、`RUNTIME_ROOT`を変えてbuildする。
 - 既定の置き場所は`build/`の下なので、`make distclean`で完成品も消える。残しておく場合は、`RUNTIME_ROOT`をrepositoryの外に置くか、`complete-<id>/`をcopyする。
-- package IDが同じで、helperやServer YAMLだけが違う完成品は、先の方が入っているKR260では拒否される。`make runtime-build`は、そのような完成品があれば`NOTE`を表示する。`P4FAB_PACKAGE_REVISION`を上げて作り直す。
+- **P4のコメントだけを直したときや、同じP4をbuildし直したときは、package IDが前と同じになることがある。** package IDは5つの入力（下記「Stage B」）だけで決まり、packageのほかのfileは含まないためである。同じIDで中身の違うpackageが入っているKR260では、`make runtime-install`は何も変えずに止まる。`config/local.mk`に`P4FAB_PACKAGE_REVISION ?= 11`（次の番号）と書き、`make runtime-build`（Stage Bだけで終わる）と`make runtime-install`を実行する。手元に同じIDの別の完成品があれば、build時に`NOTE`を表示する。Server YAMLだけを変えたときも、同じようにrevisionを上げる。
 
 ## Stage A：matching入力の生成
 

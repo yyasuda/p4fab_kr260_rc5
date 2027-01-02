@@ -104,6 +104,17 @@ if [[ $mode == install ]]; then
   stage=settings; missing=()
   for v in TARGET_HOST TARGET_USER MGMT_IFACE P4RUNTIME_PYTHON; do [[ -n ${!v:-} ]] || missing+=("$v"); done
   ((${#missing[@]} == 0)) || die "Set in config/local.mk (see config/local.mk.example): ${missing[*]}.  Nothing was sent."
+  # The loader finds out only after it has stopped the Server and PREPAREd the GEMs that the KR260 already holds
+  # other files under this package ID (the ID does not cover P4 comments, helpers or tools).  Ask first; this only reads.
+  source "$root/scripts/install_runtime_host_common.sh"; runtime_mgmt_iface_validate "$MGMT_IFACE" || exit 2
+  [[ $TARGET_HOST =~ ^[A-Za-z0-9._:-]+$ && $TARGET_USER =~ ^[a-z_][a-z0-9_-]*$ ]] || die "unsafe TARGET_HOST or TARGET_USER"
+  id=$(field "$set_dir/set.env" package_id); [[ $id =~ ^[0-9a-f]{64}-r[0-9]+$ ]] || die "invalid package ID: $id"
+  stage=same-id-check
+  ssh -- "$TARGET_USER@$TARGET_HOST" "f=p4fab-runtime/releases/$id/SHA256SUMS; [ ! -e \$f ] || cat \$f" > "$tmp/installed" 9>&- || die "Cannot read the KR260 over SSH.  Nothing was changed."
+  if [[ -s $tmp/installed ]] && ! cmp -s "$tmp/installed" "$set_dir/package/SHA256SUMS"; then
+    die "The KR260 already has other files under the package ID $id.  Nothing was changed.
+Use the next revision: set P4FAB_PACKAGE_REVISION ?= $((${id##*-r}+1)) in config/local.mk, then make runtime-build (only the packaging runs again) and make runtime-install."
+  fi
   echo "P4FAB_RUNTIME_INSTALL set=$set_dir package=$(field "$set_dir/set.env" package_id) target=$TARGET_USER@$TARGET_HOST"
   stage=install
   export TARGET_HOST TARGET_USER MGMT_IFACE P4RUNTIME_PYTHON; export TARGET_STAGE_DIR=${TARGET_STAGE_DIR:-/tmp/p4fab-runtime}
@@ -121,7 +132,7 @@ finish() {
   for o in "$RUNTIME_ROOT"/complete-*/; do   # the KR260 keeps one package and one Server YAML per package ID
     [[ $o != *.old-* && $(field "$o/set.env" package_id) == "$id" ]] || continue
     cmp -s "$o/package/SHA256SUMS" "$set_dir/package/SHA256SUMS" && cmp -s "$o/server.yaml" "$set_dir/server.yaml" || {
-      echo "NOTE: $o has the same package ID with other helpers or another Server YAML.  A KR260 that already has that one refuses this one; build with a higher P4FAB_PACKAGE_REVISION."; break; }
+      echo "NOTE: $o has the same package ID with other files or another Server YAML.  A KR260 that already has that one refuses this one; build with a higher P4FAB_PACKAGE_REVISION."; break; }
   done
   echo "P4FAB_RUNTIME_BUILD_PASS reused=$1 package=$(field "$set_dir/set.env" package_id) p4_sha256=$(sha "$set_dir/main.p4") set=$set_dir"; exit 0
 }

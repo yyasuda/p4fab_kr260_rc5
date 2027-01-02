@@ -57,6 +57,7 @@ package_five_port_runtime.sh)
   (cd "$o"; find . -type f ! -name SHA256SUMS ! -name .complete -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS); touch "$o/.complete"; step stage-b; echo FIVE_PORT_RUNTIME_PACKAGE_PASS;;
 verify_p4_provenance.sh) ;;
 install_p4runtime.sh) echo "$TARGET_USER@$TARGET_HOST $MGMT_IFACE $P4RUNTIME_PYTHON $TARGET_STAGE_DIR $*" >> "$T/args"; step install;;
+ssh) echo "$*" >> "$T/ssh"; [[ ! -e $T/ssh-fails ]] || exit 255; cat "$T/installed" 2>/dev/null || true;;
 rustc) echo "rustc 1.90.0 (test)";;
 cargo) echo "cargo 1.90.0 (test)";;
 *) echo "forbidden: $name" >> "$T/calls"; exit 99;;
@@ -90,7 +91,7 @@ class Workflow(unittest.TestCase):
         (self.src / "config/local.mk").write_text(LOCAL)
         self.bin = self.t / "bin"
         self.bin.mkdir()
-        # ssh, scp and vivado must never be reached
+        # scp and vivado must never be reached; ssh only for reading the SHA256SUMS of the same package ID
         for p in [self.bin / n for n in ("build-make", "rustc", "cargo", "ssh", "scp", "vivado", "qemu-aarch64",
                                          "protoc", "aarch64-linux-gnu-gcc")] + [self.src / n for n in (
                 "p4runtime/scripts/build_server.sh", "p4runtime/scripts/generate_target_config.sh",
@@ -107,10 +108,13 @@ class Workflow(unittest.TestCase):
     def make(self, target, *more, ok=True, **env):
         """Output, and the steps that ran."""
         (self.t / "calls").write_text("")
+        (self.t / "ssh").unlink(missing_ok=True)
         r = subprocess.run(self.args(target, *more), env={**self.env, **env}, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True)
         self.assertEqual(r.returncode == 0, ok, r.stdout)
         word = f"P4FAB_RUNTIME_{'BUILD' if 'build' in target else 'INSTALL'}_"
+        if "build" in target:
+            self.assertFalse((self.t / "ssh").exists())
         self.assertEqual((word + "PASS" in r.stdout, word + "FAIL" in r.stdout), (ok, not ok), r.stdout)
         return r.stdout, (self.t / "calls").read_text().split()
 
@@ -126,7 +130,7 @@ class Workflow(unittest.TestCase):
 
     def refused(self, *a, **k):
         out, calls = self.install(*a, ok=False, **k)
-        self.assertEqual(calls, [], out)
+        self.assertEqual((calls, (self.t / "ssh").exists()), ([], False), out)
         self.assertRegex(out, r"Run: make runtime-build|Set in config/local.mk")
         return out
 
@@ -312,6 +316,23 @@ class Workflow(unittest.TestCase):
         self.assertTrue("ubuntu@cmd-host " in last() and last().endswith("--grpc-addr 10.0.0.9:9"), last())
         (self.src / "config/local.mk").unlink()
         self.assertIn("TARGET_HOST TARGET_USER MGMT_IFACE P4RUNTIME_PYTHON", self.refused())
+
+    def test_same_package_id_with_other_files_on_the_kr260(self):
+        self.build()
+        sums = (self.sets()[0] / "package/SHA256SUMS").read_text()
+        for installed, ok in ((sums, True), (sums + "x", False), ("", True)):
+            (self.t / "installed").write_text(installed)
+            out, calls = self.install(ok=ok)
+            self.assertEqual(calls, ["install"] if ok else [])
+            self.assertRegex((self.t / "ssh").read_text(), r"\A-- ubuntu@local-host f=p4fab-runtime/releases/[0-9a-f]{64}-r10/SHA256SUMS; \[ ! -e \$f \] \|\| cat \$f\n\Z")
+        (self.t / "installed").write_text("other")
+        self.assertIn("P4FAB_PACKAGE_REVISION ?= 11", self.install(ok=False)[0])
+        (self.t / "ssh-fails").touch()
+        out, calls = self.install(ok=False)
+        self.assertEqual((calls, "Nothing was changed" in out), ([], True))
+        for bad in ("MGMT_IFACE=eth0", "TARGET_HOST=a;b", "TARGET_USER=-x"):
+            self.assertEqual(self.install(bad, ok=False)[1], [])
+            self.assertFalse((self.t / "ssh").exists())
 
     def test_missing_tool_is_found_before_vivado(self):
         for args in (["QEMU_AARCH64=/none"], ["AARCH64_SYSROOT=/none"], ["RUST_ENV=/none"], ["SERVER_CONFIG=/none"]):
