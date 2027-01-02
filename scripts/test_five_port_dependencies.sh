@@ -31,4 +31,5 @@ grep -Fq 'verify_runtime_statistics.sh' "$root/Makefile"
 grep -Fq 'stats="$software/statistics-tools/p4fab-stats"' "$root/scripts/package_five_port_runtime.sh"
 grep -Fq 'stats_abi="$software/statistics-tools/statistics-abi.env"' "$root/scripts/package_five_port_runtime.sh"
 ! grep -Fq '05e4c_final_checkpoint' "$root/tcl/build_five_port.tcl"
+grep -Fq '$(FIVE_PORT_RUNTIME_STAMP): $(STAGE_B_MARKER)' "$root/Makefile"
 echo DEPENDENCY_GRAPH_PASS

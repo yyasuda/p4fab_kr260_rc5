@@ -1,11 +1,33 @@
 # Copy to config/local.mk for host-local overrides. local.mk is ignored by Git.
+# Keep "?=": then the command line wins, next the environment, next this file, next config/default.mk.
+# Write no password or token here.
+
+# ---- Vivado (make runtime-build) ----
 AMD_TOOLS_ROOT ?= /opt/AMD/2026.1
 VIVADO_SETTINGS ?= $(AMD_TOOLS_ROOT)/Vivado/settings64.sh
 # The environment wins over this line, so a value set by your license setup is kept.
 XILINXD_LICENSE_FILE ?= /path/to/site/license
 JOBS ?= 8
+
+# ---- P4Runtime Server and TargetConfig (make runtime-build) ----
+# Rust 1.90.0.  Leave RUST_ENV empty if cargo is on PATH; otherwise a file to source, e.g. $(HOME)/.cargo/env
+RUST_ENV ?=
+# AArch64 user-mode QEMU: a command on PATH or an absolute path.
+QEMU_AARCH64 ?= qemu-aarch64
+# A Server build downloads its pinned source from GitHub and, the first time, the crates of Cargo.lock.
+# Offline: a local clone of the upstream repository in SERVER_UPSTREAM, and SERVER_FETCH ?= 0.
+# SERVER_UPSTREAM ?= /path/to/vnp4_runtime_server
+# SERVER_FETCH ?= 0
+
+# ---- KR260 (make runtime-install) ----
 TARGET_HOST ?=
-TARGET_USER ?=
+TARGET_USER ?= ubuntu
+# USB management interface on the KR260 (not on this Host); "ip -br link" there shows it, e.g. enx<MAC>.
+MGMT_IFACE ?=
+# Python with p4runtime-shell 0.0.6 on this Host (p4runtime/client/README.md).
+P4RUNTIME_PYTHON ?=
+# Default: $(TARGET_HOST):50051
+# GRPC_ADDR ?=
 TARGET_STAGE_DIR ?= /tmp/p4fab-runtime
 # verilog-ethernet is a pinned Git submodule under third_party/; no external
 # workspace source path is required.

@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""make runtime-build and make runtime-install with the real Makefile and the real workflow script.
+
+Vivado, the Server build, QEMU, the packager and the installer are replaced by small programs in a
+copy of the source, so this needs neither Vivado nor a KR260 and connects to nothing.  It tests the
+order, the reuse and the refusals, not the contents of a real build.
+"""
+import hashlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STAGES = ["stage-a", "server", "targetconfig", "stage-b"]
+
+# One program for every replaced step.  $0 decides which one.  Output contents depend on the P4.
+STUB = r'''#!/bin/bash
+set -eu
+T=@T@; name=$(basename "$0"); p4=$(sha256sum "$T/src/p4/main.p4" | cut -c1-64); sha() { sha256sum "$1" | cut -c1-64; }
+step() {  # log the call; then fail, stay silent or hang when the test asks for it
+  echo "$1" >> "$T/calls"; [[ $(cat "$T/hang" 2>/dev/null) != "$1" ]] || { touch "$T/hanging"; sleep 60; }
+  [[ $(cat "$T/edit" 2>/dev/null) != "$1" ]] || echo "// edited" >> "$T/src/p4/main.p4"
+  [[ $(cat "$T/fail" 2>/dev/null) != "$1" ]] || { echo "$1 broke" >&2; exit 7; }
+  [[ $(cat "$T/silent" 2>/dev/null) != "$1" ]] || exit 0; }
+opt() { local n=$1; shift; while (($#)); do [[ $1 != "$n" ]] || { echo "$2"; return; }; shift; done; }
+case $name in
+build-make)
+  for x; do [[ $x != BUILD_DIR=* ]] || b=${x#*=}; done; ip=$b/p4/vivado_project/ip/vitis_net_p4_core
+  echo "MAKEFLAGS=${MAKEFLAGS:-} $*" >> "$T/args"
+  mkdir -p "$ip/src/verilog" "$b/p4/p4info" "$b/software/driver/"{lib,include} "$b/five-port/"{artifacts,reports}
+  for f in "$ip/main.json" "$ip/vitis_net_p4_core.xci" "$ip/src/verilog/vitis_net_p4_core_pkg.sv" "$b/p4/p4info/p4fab.p4info.json" "$b/p4/"{runtime-config.env,provenance.env,input-identity.env,generation-guard.txt} \
+    "$b/software/driver/lib/libvitisnetp4drv."{a,so} "$b/software/driver/include/vitis_net_p4_core_defs.h" "$b/five-port/artifacts/p4fab_five_port."{bit,xsa} "$b/five-port/reports/statistics_rtl_identity.txt"; do echo "$(basename "$f") $p4 $(cat "$T/salt" 2>/dev/null)" > "$f"; done
+  step stage-a; echo RUNTIME_BUILD_INPUTS_PASS;;
+build_server.sh)
+  o=$(opt --output "$@"); d=$(opt --driver-root "$@"); mkdir "$o" "$o/cargo-target"; echo "server $p4" > "$o/vnp4rs"; echo "$RUSTUP_TOOLCHAIN $*" >> "$T/args"
+  (cd "$d" && find lib include -type f -print0 | sort -z | xargs -0 sha256sum) > "$o/driver-input.sha256"; touch "$o/"{toolchain.txt,link-evidence.txt,SHA256SUMS}
+  printf 'DRIVER_LIB_A_SHA256=%s\nDRIVER_DEFS_H_SHA256=%s\nDRIVER_FILE_LIST_SHA256=%s\nSERVER_BINARY_SHA256=%s\n' "$(sha "$d/lib/libvitisnetp4drv.a")" "$(sha "$d/include/vitis_net_p4_core_defs.h")" "$(sha "$o/driver-input.sha256")" "$(sha "$o/vnp4rs")" > "$o/BUILD-IDENTITY.txt"
+  step server; echo P4FAB_SERVER_BUILD_PASS;;
+generate_target_config.sh)
+  o=$(opt --output "$@"); b=$(opt --build-dir "$@"); mkdir "$o"; cd "$o"; ip=$b/p4/vivado_project/ip/vitis_net_p4_core
+  cp "$(opt --server "$@")" vnp4rs; cp "$b/software/driver/lib/libvitisnetp4drv.so" "$ip/main.json" "$b/p4/p4info/p4fab.p4info.json" .
+  sha256sum vnp4rs libvitisnetp4drv.so main.json p4fab.p4info.json > inputs.sha256; touch inputs.txt summary.txt p4info-check.log; echo "tc $p4 $(date +%N)" > target-config.json   # the real one differs every time, too
+  step targetconfig; echo P4FAB_TARGETCONFIG_PASS;;
+package_five_port_runtime.sh)
+  s=$2/../software; p=$2/../p4; o=$3; mkdir -p "$o"; cp "$s/driver/lib/libvitisnetp4drv.a" "$s/driver/include/vitis_net_p4_core_defs.h" "$p/p4info/p4fab.p4info.json" "$p/vivado_project/ip/vitis_net_p4_core/main.json" "$T/src/p4/main.p4" "$1/runtime/five_port/common_07d5k.sh" "$o/"
+  cp "$P4FAB_TARGET_CONFIG" "$o/target-config.json"; cp "$2/artifacts/p4fab_five_port.bit" "$o/p4fab_kr260.bit.bin"
+  printf 'package_revision=%s\npackage_id=%s-r%s\nsource_commit=%s\np4_source_sha256=%s\ndriver_library_sha256=%s\ntarget_config_sha256=%s\nmain_json_sha256=%s\nbitstream_sha256=%s\np4info_sha256=%s\n' "$P4FAB_PACKAGE_REVISION" "$(sha "$o/target-config.json")" "$P4FAB_PACKAGE_REVISION" "$P4FAB_SOURCE_COMMIT" "$p4" \
+    "$(sha "$o/libvitisnetp4drv.a")" "$(sha "$o/target-config.json")" "$(sha "$o/main.json")" "$(sha "$o/p4fab_kr260.bit.bin")" "$(sha "$o/p4fab.p4info.json")" > "$o/runtime-manifest"
+  (cd "$o"; find . -type f ! -name SHA256SUMS ! -name .complete -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS); touch "$o/.complete"; step stage-b; echo FIVE_PORT_RUNTIME_PACKAGE_PASS;;
+verify_p4_provenance.sh) ;;
+install_p4runtime.sh) echo "$TARGET_USER@$TARGET_HOST $MGMT_IFACE $P4RUNTIME_PYTHON $TARGET_STAGE_DIR $*" >> "$T/args"; step install;;
+rustc) echo "rustc 1.90.0 (test)";;
+cargo) echo "cargo 1.90.0 (test)";;
+*) echo "forbidden: $name" >> "$T/calls"; exit 99;;
+esac
+'''
+LOCAL = """TARGET_HOST ?= local-host
+TARGET_USER ?= ubuntu
+MGMT_IFACE ?= enx020000000001
+P4RUNTIME_PYTHON ?= /venv/python
+"""
+
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="p4fab-workflow.")
+        self.addCleanup(t.cleanup)
+        self.t, self.src = Path(t.name), Path(t.name) / "src"
+        names = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT,
+                               capture_output=True, text=True, check=True).stdout.split("\0")
+        for n in names:
+            if re.match(r"(Makefile|config|constraints|linux-platform|p4|rtl|tcl|tools|runtime|scripts|target|p4runtime)(/|$)", n) \
+                    and (ROOT / n).is_file():
+                (self.src / n).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / n, self.src / n)
+        (self.src / "third_party/verilog-ethernet/rtl").mkdir(parents=True)
+        (self.src / "third_party/verilog-ethernet/rtl/x.v").write_text("x\n")
+        (self.src / "config/local.mk").write_text(LOCAL)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        # ssh, scp and vivado must never be reached
+        for p in [self.bin / n for n in ("build-make", "rustc", "cargo", "ssh", "scp", "vivado", "qemu-aarch64",
+                                         "protoc", "aarch64-linux-gnu-gcc")] + [self.src / n for n in (
+                "p4runtime/scripts/build_server.sh", "p4runtime/scripts/generate_target_config.sh",
+                "scripts/package_five_port_runtime.sh", "scripts/verify_p4_provenance.sh", "scripts/install_p4runtime.sh")]:
+            p.write_text(STUB.replace("@T@", str(self.t)))
+            p.chmod(0o755)
+        self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.t), "LC_ALL": "C.UTF-8",
+                    "P4FAB_SOURCE_COMMIT": "1" * 40, "P4FAB_VERILOG_ETHERNET_COMMIT": "2" * 40, "AARCH64_SYSROOT": str(self.t)}
+        self.p4, self.rt = self.src / "p4/main.p4", self.src / "build/runtime-build"
+
+    def args(self, target, *more):
+        return ["make", "-C", str(self.src), target, f"MAKE_COMMAND={self.bin}/build-make", *more]
+
+    def make(self, target, *more, ok=True, **env):
+        """Output, and the steps that ran."""
+        (self.t / "calls").write_text("")
+        r = subprocess.run(self.args(target, *more), env={**self.env, **env}, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+        self.assertEqual(r.returncode == 0, ok, r.stdout)
+        word = f"P4FAB_RUNTIME_{'BUILD' if 'build' in target else 'INSTALL'}_"
+        self.assertEqual((word + "PASS" in r.stdout, word + "FAIL" in r.stdout), (ok, not ok), r.stdout)
+        return r.stdout, (self.t / "calls").read_text().split()
+
+    def build(self, *a, **k): return self.make("runtime-build", *a, **k)
+    def install(self, *a, **k): return self.make("runtime-install", *a, **k)
+    def ask(self, what, step): (self.t / what).write_text(step)
+    def sets(self): return sorted(p for p in self.rt.glob("complete-*") if ".old-" not in p.name)
+
+    def replace_keeping_mtime(self, path, text):
+        st = path.stat()
+        path.write_text(text)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    def refused(self, *a, **k):
+        out, calls = self.install(*a, ok=False, **k)
+        self.assertEqual(calls, [], out)
+        return out
+
+    def test_build_reuse_install(self):
+        self.assertIn("make runtime-build", self.refused())
+        out, calls = self.build()
+        self.assertEqual(calls, STAGES)
+        self.assertTrue(out.strip().split("\n")[-2 if "Leaving" in out else -1].startswith("P4FAB_RUNTIME_BUILD_PASS reused=no"), out)
+        one, = self.sets()
+        before = {p: sha(p) for p in one.rglob("*") if p.is_file()}
+        os.utime(self.p4)                                   # a newer time stamp is not a change
+        out, calls = self.build()
+        self.assertEqual((calls, "reused=yes" in out), ([], True))
+        for _ in range(2):                                  # loading the same set again needs no build
+            out, calls = self.install()
+            self.assertEqual(calls, ["install"])
+        self.assertEqual((self.t / "args").read_text().strip().split("\n")[-1],
+                         f"ubuntu@local-host enx020000000001 /venv/python /tmp/p4fab-runtime --package {one}/package --server {one}/server/vnp4rs "
+                         f"--server-sha256 {sha(one / 'server/vnp4rs')} --server-config {one}/server.yaml --grpc-addr local-host:50051")
+        shutil.rmtree(next(self.rt.glob("work-*")))         # the finished set is enough
+        self.assertEqual((self.build()[1], self.install()[1]), ([], ["install"]))
+        self.assertEqual(before, {p: sha(p) for p in one.rglob("*") if p.is_file()})
+
+    def test_p4_change_and_return(self):
+        first = self.p4.read_text()
+        self.build()
+        one, = self.sets()
+        self.replace_keeping_mtime(self.p4, first + "// other\n")
+        self.assertIn("p4/main.p4", self.refused())
+        self.assertEqual(self.build()[1], STAGES)
+        self.assertEqual(len(self.sets()), 2)
+        self.assertEqual(self.install()[1], ["install"])
+        self.replace_keeping_mtime(self.p4, first)          # back to the first P4: no build at all
+        self.assertEqual(self.build()[1], [])
+        self.install()
+        self.assertIn(str(one), (self.t / "args").read_text().strip().split("\n")[-1])
+
+    def test_what_each_input_rebuilds(self):
+        self.build()
+        noted = False                                       # the same package ID with other contents
+        for path, want in (("rtl/p4fab_global_timebase.sv", STAGES), ("tcl/build_five_port.tcl", STAGES), ("config/platform.mk", STAGES),
+                           ("third_party/verilog-ethernet/rtl/x.v", STAGES), ("p4runtime/server/PATCHES.sha256", STAGES[1:]),
+                           ("p4runtime/scripts/check_target_config.py", STAGES[2:]), ("runtime/five_port/common_07d5k.sh", STAGES[3:]),
+                           ("p4runtime/server/config/server-rc5-nondfx.yaml.example", []), ("README.md", None), ("scripts/install_autoload.sh", None)):
+            with self.subTest(path):
+                f = self.src / path
+                n = len(self.sets())
+                if f.exists():
+                    self.replace_keeping_mtime(f, f.read_text() + "\n# changed\n")
+                else:
+                    f.write_text("new\n")
+                if want is not None:
+                    self.refused()
+                out, calls = self.build()
+                self.assertEqual(calls, want or [])
+                self.assertEqual("higher P4FAB_PACKAGE_REVISION" in out, "common_07d5k" in path or "yaml" in path or noted, out)
+                noted = noted or "common_07d5k" in path
+                self.assertEqual(len(self.sets()), n + (want is not None))
+        (self.src / "rtl/new.sv").write_text("x")           # the Makefile takes every file of rtl/
+        self.assertEqual(self.build()[1], STAGES)
+        self.assertEqual(self.build("P4FAB_PACKAGE_REVISION=11")[1], STAGES[3:])
+        self.refused("P4FAB_PACKAGE_REVISION=12")
+        self.assertEqual(self.build("VIVADO_SETTINGS=/other/settings64.sh")[1], STAGES)
+        self.assertEqual(self.build("JOBS=3", "TARGET_HOST=else")[1], [])
+
+    def test_failure_of_each_stage(self):
+        for how in ("fail", "silent"):                      # an exit code, or no PASS line
+            for i, step in enumerate(STAGES):
+                with self.subTest(f"{how} {step}"):
+                    self.p4.write_text(f"// {how} {step}\n")
+                    n = len(self.sets())
+                    self.ask(how, step)
+                    out, calls = self.build(ok=False)
+                    self.assertEqual(calls, STAGES[:i + 1])  # nothing after it, no second try
+                    self.assertIn(f"stage={step}", out)
+                    self.assertEqual(len(self.sets()), n)
+                    self.refused()
+                    self.ask(how, "")
+                    self.assertEqual(self.build()[1], STAGES[i:])   # verified stages are kept
+
+    def test_interrupted(self):
+        self.build()
+        for i, step in enumerate(STAGES):
+            for sig in (signal.SIGINT, signal.SIGKILL):
+                with self.subTest(f"{step} {sig.name}"):
+                    self.p4.write_text(f"// {step} {sig}\n")
+                    self.ask("hang", step)
+                    (self.t / "hanging").unlink(missing_ok=True)
+                    p = subprocess.Popen(self.args("runtime-build"), env=self.env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                    while not (self.t / "hanging").exists():
+                        time.sleep(0.01)
+                    if sig == signal.SIGINT and i == 0:
+                        self.assertIn("another make", self.build(ok=False)[0])
+                    os.killpg(p.pid, sig)
+                    self.assertNotIn("RUNTIME_BUILD_PASS", p.communicate()[0])
+                    self.ask("hang", "")
+                    self.refused()
+                    self.assertEqual(self.build()[1], STAGES[i:])
+
+    def test_damaged_or_mixed_set(self):
+        first = self.p4.read_text()
+        self.p4.write_text("// another program\n")
+        self.build()
+        other, = self.sets()
+        self.p4.write_text(first)
+        self.build()
+        mine = next(s for s in self.sets() if s != other)
+
+        def sums(d):
+            subprocess.run("find . -type f ! -path ./SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > ../s && mv ../s SHA256SUMS", shell=True, cwd=d, check=True)
+        def damage(name): return lambda: (mine / name).write_bytes((mine / name).read_bytes() + b"x")
+        def mix(*names):                                    # files of the other build, with correct checksums
+            def f():
+                for n in names:
+                    shutil.rmtree(mine / n) if (mine / n).is_dir() else (mine / n).unlink()
+                    (shutil.copytree if (other / n).is_dir() else shutil.copy2)(other / n, mine / n)
+                sums(mine)
+            return f
+        cases = [damage(n) for n in ("package/p4fab_kr260.bit.bin", "package/target-config.json", "server/vnp4rs", "server.yaml", "main.p4", "set.env", "SHA256SUMS")]
+        cases += [lambda: (mine / "server/vnp4rs").unlink(), lambda: (mine / "package/extra").write_text("x"), lambda: (mine / "set.env").write_text(""),
+                  mix("package"), mix("server"), mix("targetconfig"), mix("package", "targetconfig"), mix("server", "targetconfig"), mix("main.p4"),
+                  mix("package", "server", "targetconfig", "main.p4"), mix("package", "server", "targetconfig", "main.p4", "inputs.txt", "set.env")]
+        for i, make_bad in enumerate(cases):
+            with self.subTest(i):
+                make_bad()
+                self.assertIn("make runtime-build", self.refused())
+                out, calls = self.build()                   # assembled again from verified stages
+                self.assertEqual((calls, "moved aside" in out), ([], True))
+                self.assertEqual(self.install()[1], ["install"])
+
+    def test_damaged_stage_output(self):
+        self.build()
+        shutil.rmtree(self.sets()[0])
+        work = next(self.rt.glob("work-*"))
+        for f, want in (("stage-a/software/driver/lib/libvitisnetp4drv.so", STAGES[:1]), ("server/vnp4rs", STAGES[1:2]),
+                        ("targetconfig/target-config.json", STAGES[2:]), ("package/runtime-manifest", STAGES[3:]), ("package/p4fab_kr260.bit.bin", STAGES[3:])):
+            with self.subTest(f):
+                (work / f).write_text("old")
+                out, calls = self.build()
+                self.assertEqual(calls, want, out)
+                shutil.rmtree(self.sets()[0])
+        (work / "stage-a/five-port/artifacts/p4fab_five_port.bit").write_text("old")
+        (self.t / "salt").write_text("the next Vivado run gives other bytes")
+        self.assertEqual(self.build()[1], STAGES)           # nothing made from the earlier bytes is kept
+
+    def test_input_changed_during_the_build(self):
+        for step in STAGES:
+            self.p4.write_text(f"// {step}\n")
+            self.ask("edit", step)
+            out, calls = self.build(ok=False)
+            self.assertIn("inputs changed during the build", out)
+            self.assertEqual((calls, self.sets()), (STAGES[:STAGES.index(step) + 1], []))
+            self.ask("edit", "")
+
+    def test_install_settings_and_failure(self):
+        self.build()
+        self.ask("fail", "install")
+        out, calls = self.install(ok=False)
+        self.assertEqual(calls, ["install"])                # once, no second load
+        self.assertIn("not repeated", out)
+        self.ask("fail", "")
+        last = lambda: (self.t / "args").read_text().strip().split("\n")[-1]
+        self.install(TARGET_HOST="env-host")
+        self.assertIn("ubuntu@env-host ", last())
+        self.install("TARGET_HOST=cmd-host", "GRPC_ADDR=10.0.0.9:9", TARGET_HOST="env-host")
+        self.assertTrue("ubuntu@cmd-host " in last() and last().endswith("--grpc-addr 10.0.0.9:9"), last())
+        (self.src / "config/local.mk").unlink()
+        self.assertIn("TARGET_HOST TARGET_USER MGMT_IFACE P4RUNTIME_PYTHON", self.refused())
+
+    def test_missing_tool_is_found_before_vivado(self):
+        for args in (["QEMU_AARCH64=/none"], ["AARCH64_SYSROOT=/none"], ["RUST_ENV=/none"], ["SERVER_CONFIG=/none"]):
+            self.assertEqual(self.build(*args, ok=False)[1], [])
+        (self.bin / "rustc").write_text("#!/bin/sh\necho rustc 1.80.0\n")
+        self.assertEqual(self.build(ok=False)[1], [])
+
+    def test_dry_run_jobs_and_options(self):
+        (self.t / "calls").write_text("")
+        for target in ("runtime-build", "runtime-install"):
+            subprocess.run(self.args(target, "-n"), env=self.env, check=True, capture_output=True)
+        self.assertEqual(((self.t / "calls").read_text(), self.rt.exists()), ("", False))
+        self.build("-j8", "JOBS=5", "SERVER_FETCH=0", "SERVER_UPSTREAM=/u", P4FAB_J10B_WRAPPER_SOURCE="/x")
+        text = (self.t / "args").read_text()
+        self.assertIn("MAKEFLAGS= ", text)
+        self.assertIn(" JOBS=5 check-tools runtime-build-inputs", text)
+        self.assertRegex(text, r"1\.90\.0 --driver-root .* --upstream /u\n")
+
+
+class StageB(unittest.TestCase):
+    def test_freshness(self):
+        """make runtime: another TargetConfig or revision makes the finished package out of date."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            pkg, mark = t / "p", t / "b/marker"
+            def run(*a):
+                subprocess.run([ROOT / "scripts/stage_b_freshness.sh", pkg, mark, *map(str, a)], check=True, capture_output=True)
+                return not (pkg / ".complete").exists() or mark.stat().st_mtime > (pkg / ".complete").stat().st_mtime
+            (t / "a").write_text("a"); (t / "b2").write_text("b")
+            self.assertTrue(run("", ""))
+            pkg.mkdir(); (pkg / "target-config.json").write_text("a")
+            (pkg / "runtime-manifest").write_text("package_revision=10\n"); (pkg / ".complete").touch()
+            for args, want in ((("", ""), False), ((t / "a", "10"), False), ((t / "b2", ""), True), ((t / "a", ""), True)):
+                time.sleep(0.02)
+                self.assertEqual(run(*args), want, args)     # once out of date, it stays so until Stage B has run
+            (pkg / ".complete").touch()
+            self.assertFalse(run(t / "a", ""))
+            time.sleep(0.02)
+            self.assertTrue(run("", "11"))
+            self.assertTrue(run(t / "gone", ""))
+
+
+if __name__ == "__main__":
+    # Every test has its own directory, so they can run side by side.
+    tests = [x for c in (Workflow, StageB) for x in unittest.defaultTestLoader.loadTestsFromTestCase(c)]
+    def one(x):
+        r = unittest.TestResult()
+        x.run(r)
+        return x.id().split(".")[-1], r.errors + r.failures
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        results = list(pool.map(one, tests))
+    bad = 0
+    for name, problems in results:
+        for _, text in problems:
+            print(f"---- {name}\n{text[-2500:]}")
+        bad += bool(problems)
+    print(f"RUNTIME_WORKFLOW_TEST_{'FAIL' if bad else 'PASS'} tests={len(tests)} failed={bad}")
+    raise SystemExit(bool(bad))

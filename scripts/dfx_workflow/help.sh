@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cat <<'EOF'
+P4Fab standard runtime (settings: config/local.mk, see config/local.mk.example)
+
+  make runtime-build     build everything for p4/main.p4 (Vivado, P4Runtime Server, TargetConfig,
+                         runtime package) and check it; never contacts the KR260
+  make runtime-install   install the finished build on the KR260 and load the FPGA; never builds
+  make runtime-build-inputs | runtime | install    the single steps (RUNTIME_BUILD_PROCEDURE.md)
+
 P4Fab DFX development workflow
 
   make help

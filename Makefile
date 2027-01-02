@@ -53,6 +53,7 @@ FIVE_PORT_XSA := $(FIVE_PORT_BUILD_DIR)/artifacts/p4fab_five_port.xsa
 FIVE_PORT_STAMP := $(FIVE_PORT_BUILD_DIR)/stamps/implementation.stamp
 FIVE_PORT_RUNTIME_DIR := $(FIVE_PORT_BUILD_DIR)/runtime/release
 FIVE_PORT_RUNTIME_STAMP := $(FIVE_PORT_RUNTIME_DIR)/.complete
+STAGE_B_MARKER := $(FIVE_PORT_BUILD_DIR)/stage-b-settings.marker
 HARDWARE_ABI_DESCRIPTOR := $(PROJECT_ROOT)/linux-platform/manifests/hardware-abi.env
 FIVE_PORT_RTL_SOURCES := $(wildcard $(PROJECT_ROOT)/rtl/*.sv) $(wildcard $(PROJECT_ROOT)/rtl/*.v) \
 	$(wildcard $(PROJECT_ROOT)/rtl/five_port/*.sv)
@@ -94,7 +95,7 @@ DFX_REMOTE_RUNTIME ?= /home/ubuntu/08a_reset_run6
 DFX_THREADS ?= 12
 DFX_WORKFLOW := $(PROJECT_ROOT)/scripts/dfx_workflow
 
-.PHONY: all help build deploy replace status dfx-full-load dfx-restore check-tools check-structure p4 p4-drivers table-tools statistics-tools host-stats-test vivado bitstream runtime runtime-build-inputs five-port-hardware five-port-runtime five-port-dependency-test FORCE install host-test check-platform dfx-dry-run-only clean distclean
+.PHONY: all help build deploy replace status dfx-full-load dfx-restore check-tools check-structure p4 p4-drivers table-tools statistics-tools host-stats-test vivado bitstream runtime runtime-build runtime-install runtime-build-inputs five-port-hardware five-port-runtime five-port-dependency-test FORCE install host-test check-platform dfx-dry-run-only clean distclean
 
 FORCE:
 
@@ -318,7 +319,12 @@ five-port-hardware: $(FIVE_PORT_STAMP)
 runtime-build-inputs: check-platform p4 p4-drivers table-tools statistics-tools five-port-hardware
 	@echo "RUNTIME_BUILD_INPUTS_PASS build=$(FIVE_PORT_BUILD_DIR)"
 
-$(FIVE_PORT_RUNTIME_STAMP): $(FIVE_PORT_STAMP) $(P4_PROVENANCE) $(TABLE_INFO) $(TABLE_RESET) $(TABLE_API_TEST) $(STATS_TOOL) $(STATS_ABI) \
+# An explicitly given TargetConfig or revision that differs from the finished package makes it out of date.
+$(STAGE_B_MARKER): FORCE
+	@$(PROJECT_ROOT)/scripts/stage_b_freshness.sh $(FIVE_PORT_RUNTIME_DIR) $@ "$${P4FAB_TARGET_CONFIG:-}" \
+	  "$(if $(filter environment command,$(origin P4FAB_PACKAGE_REVISION)),$(P4FAB_PACKAGE_REVISION))"
+
+$(FIVE_PORT_RUNTIME_STAMP): $(STAGE_B_MARKER) $(FIVE_PORT_STAMP) $(P4_PROVENANCE) $(TABLE_INFO) $(TABLE_RESET) $(TABLE_API_TEST) $(STATS_TOOL) $(STATS_ABI) \
 	$(P4_MAIN_JSON) $(P4INFO_JSON) $(DRIVER_LIB) $(DRIVER_DEFS) $(P4_RUNTIME_ENV) \
 	$(PROJECT_ROOT)/scripts/package_five_port_runtime.sh \
 	$(PROJECT_ROOT)/scripts/verify_statistics_abi.sh \
@@ -347,6 +353,18 @@ five-port-runtime: $(FIVE_PORT_RUNTIME_STAMP)
 # RC3 standard runtime.  There is no fallback to the historical three-port
 # package or statistics ABI.
 runtime: check-tools five-port-runtime
+
+# The whole standard path in two steps; see RUNTIME_BUILD_PROCEDURE.md.  runtime-build never contacts a
+# KR260, and runtime-install never builds.
+runtime-build runtime-install:
+	@RUNTIME_ROOT="$(RUNTIME_ROOT)" BUILD_MAKE="$(MAKE_COMMAND)" JOBS="$(JOBS)" VIVADO_SETTINGS="$(VIVADO_SETTINGS)" BOOTGEN="$(BOOTGEN)" \
+	  CROSS_COMPILE="$(CROSS_COMPILE)" GENERATION="$(FIVE_PORT_GENERATION)" FIT_CONFIGURATION="$(FIVE_PORT_FIT_CONFIGURATION)" \
+	  PACKAGE_REVISION="$(P4FAB_PACKAGE_REVISION)" SOURCE_COMMIT="$(P4FAB_SOURCE_COMMIT)" VERILOG_ETHERNET_COMMIT="$(P4FAB_VERILOG_ETHERNET_COMMIT)" \
+	  RUST_ENV="$(RUST_ENV)" RUSTUP_TOOLCHAIN="$(RUSTUP_TOOLCHAIN)" SERVER_UPSTREAM="$(SERVER_UPSTREAM)" SERVER_FETCH="$(SERVER_FETCH)" \
+	  QEMU_AARCH64="$(QEMU_AARCH64)" AARCH64_SYSROOT="$(AARCH64_SYSROOT)" SERVER_CONFIG="$(SERVER_CONFIG)" \
+	  TARGET_HOST="$(TARGET_HOST)" TARGET_USER="$(TARGET_USER)" MGMT_IFACE="$(MGMT_IFACE)" TARGET_STAGE_DIR="$(TARGET_STAGE_DIR)" \
+	  GRPC_ADDR="$(GRPC_ADDR)" P4RUNTIME_PYTHON="$(P4RUNTIME_PYTHON)" \
+	  $(PROJECT_ROOT)/scripts/runtime_workflow.sh $(@:runtime-%=%)
 
 five-port-dependency-test:
 	@$(PROJECT_ROOT)/scripts/test_five_port_dependencies.sh $(PROJECT_ROOT) $(BUILD_DIR)
