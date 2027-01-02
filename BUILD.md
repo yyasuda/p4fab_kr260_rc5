@@ -19,7 +19,7 @@ site-local pathは`config/local.mk`へ置き、sourceへ埋め込まない。
 
 ## Entry point（標準経路）
 
-runtime packageはTargetConfigを同梱するため、次の4段で生成する。
+通常は`make runtime-build`だけでよい（[RUNTIME_BUILD_PROCEDURE.md](RUNTIME_BUILD_PROCEDURE.md)「標準の操作」）。中では次の4段を実行している。1段ずつ実行することもできる。
 
 ```bash
 cp config/local.mk.example config/local.mk
@@ -80,6 +80,7 @@ P4の生成後、`scripts/check_p4_generation.sh`が生成結果を検査する�
 - RAM Style policy変更: 同じ全経路を再生成
 - mtimeを保存した内容変更: `p4_input_identity.sh`が検出
 - no-op: content identity/provenance確認以外の不要なVivado生成を行わない
+- `make runtime`に、完成済みのpackageと違う`P4FAB_TARGET_CONFIG`または`P4FAB_PACKAGE_REVISION`を指定: Stage Bをやり直す（`scripts/stage_b_freshness.sh`）
 - output混在: `verify_p4_provenance.sh`または単一XCI guardで停止
 - statistics source変更: 5ポートtoolと`statistics-abi.env`を同じsource identityから再生成
 - statistics ABI不一致: package生成前のsemantic guardで停止

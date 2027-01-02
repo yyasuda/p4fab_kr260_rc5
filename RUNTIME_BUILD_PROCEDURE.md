@@ -31,6 +31,54 @@ GenerationはLinux DT/FITとPLの整合性契約である。P4を変更しただ
 - GCC 11.4.0（AArch64 cross）
 - QEMU 8.1.0（Vitis 2024.2同梱）
 
+## 標準の操作：`make runtime-build`と`make runtime-install`
+
+通常はこの2つだけを使う。この後の節は、1段ずつ実行するときの手順と、各段の詳細である。
+
+```bash
+cp config/local.mk.example config/local.mk     # 最初の1回。自分の環境に合わせて編集する
+cp my_program.p4 p4/main.p4
+make runtime-build                             # P4FAB_RUNTIME_BUILD_PASS
+make runtime-install                           # P4FAB_RUNTIME_INSTALL_PASS
+```
+
+`make runtime-build`は、Stage A、Server build、TargetConfig生成、Stage Bを、この順に実行する。各段は下記の節と同じscriptで行う。最後に、P4、driver、P4Info、`main.json`、bitstream、TargetConfig、Server、packageが同じbuildのものであることをSHA-256で照合し、すべて合ったときだけ`P4FAB_RUNTIME_BUILD_PASS`を表示する。KR260へは接続しない。途中で失敗すれば`P4FAB_RUNTIME_BUILD_FAIL stage=<段> log=<log>`を表示し、後の段へは進まない。
+
+`make runtime-install`は、完成品を`scripts/install_p4runtime.sh`（`RUNTIME.md`「標準install」）へ渡す。buildはしない。今のP4、source、設定に対応する完成品がない場合と、完成品が壊れている場合は、KR260へ何も送らずに止まる。失敗しても、自動ではやり直さない。**実行のたびにFPGAをloadし直す。** 同じ完成品は、再buildせずに何度でもinstallできる（評価licenseの48時間制限で止まった後や、再起動の後など）。
+
+### 設定
+
+`config/local.mk`に書く。項目と説明は`config/local.mk.example`にある。優先順位は、makeの引数、環境変数、`config/local.mk`、既定値の順である（`local.mk`では`?=`で書く。`=`で書くと、環境変数より優先される）。passwordやtokenは書かない。
+
+Server buildは、固定したupstream sourceと、`Cargo.lock`にあるcrateをnetworkから取得する。networkを使わない場合は、`SERVER_UPSTREAM`にupstreamのlocal cloneを指定し、`SERVER_FETCH ?= 0`とする（crateが取得済みであること）。
+
+### 出力と再利用
+
+出力先は`RUNTIME_ROOT`（既定`<BUILD_DIR>/runtime-build`）である。
+
+| Directory | 内容 |
+|---|---|
+| `work-<id>/` | 各段の作業場所とlog。Stage Aの入力ごとに1つ |
+| `complete-<id>/` | 完成品。`package/`、`server/`、`targetconfig/`、`server.yaml`、`main.p4`、`inputs.txt`（全入力のSHA-256）、`set.env`、`SHA256SUMS` |
+
+`<id>`は、入力fileの内容と設定のSHA-256から決まる。fileの時刻は使わない。
+
+| 変更したもの | やり直す段 |
+|---|---|
+| なし、fileの時刻だけ、文書（`*.md`） | なし。完成品を照合して終わる |
+| P4、RTL、Tcl、XDC、submodule、table/statistics tool、`VIVADO_SETTINGS`、`CROSS_COMPILE`、generation | Stage Aから |
+| Server patch、`build_server.sh` | Serverから |
+| TargetConfigの生成・照合script | TargetConfigから |
+| `runtime/`、package作成script、`P4FAB_PACKAGE_REVISION` | Stage Bだけ |
+| `SERVER_CONFIG`の内容 | なし。新しい完成品だけを作る |
+
+- P4を元に戻すと、前の完成品がそのまま使われる。
+- 完成品は上書きされない。壊れた完成品と、途中で止まった段の出力は、`*.old-<時刻>`へ名前を変えて残し、作り直す。不要になったら手で消す。
+- 完成品ができた後は、対応する`work-<id>/`を消してもよい（1つで数百MB）。
+- Vivado、Rust、QEMUなどのtool本体の中身は、入力に含めない。同じpathのtoolを入れ替えたときは、`RUNTIME_ROOT`を変えてbuildする。
+- 既定の置き場所は`build/`の下なので、`make distclean`で完成品も消える。残しておく場合は、`RUNTIME_ROOT`をrepositoryの外に置くか、`complete-<id>/`をcopyする。
+- package IDが同じで、helperやServer YAMLだけが違う完成品は、先の方が入っているKR260では拒否される。`make runtime-build`は、そのような完成品があれば`NOTE`を表示する。`P4FAB_PACKAGE_REVISION`を上げて作り直す。
+
 ## Stage A：matching入力の生成
 
 ```bash
@@ -156,6 +204,8 @@ P4FAB_PACKAGE_REVISION="$REVISION" \
 VIVADO_SETTINGS=/path/to/Vivado/2026.1/settings64.sh \
 make runtime                                   # FIVE_PORT_RUNTIME_PACKAGE_PASS
 ```
+
+完成済みのpackageと違うTargetConfigまたはrevisionを指定すると、Stage Bをやり直す。RC5.4までは、古いpackageを残したまま正常終了していた。
 
 次を確認する。
 - `FIVE_PORT_RUNTIME_PACKAGE_PASS`

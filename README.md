@@ -63,16 +63,14 @@ WARNING: [xilinx.com:ip:vitis_net_p4:2.5-0] vitis_net_p4_core: License 'sdnet_p4
 2. repositoryと固定submoduleを取得する。
 3. 1段階目のrepository（`p4fab_kr260_rc5_platform`、tag `rc5.2`）でLinux platformを作り、KR260へ導入して起動する（[docs/linux-platform.md](docs/linux-platform.md)）。
 4. Vivado 2026.1、VNP4 2.5、license、AArch64 cross toolchain、Rust 1.90.0、AArch64 QEMUを確認する。
-5. [RUNTIME_BUILD_PROCEDURE.md](RUNTIME_BUILD_PROCEDURE.md)に従い、Stage A → P4Runtime Server build（Stage Aのdriverを使用）→ TargetConfig生成（AArch64 QEMU）→ Stage Bでruntime packageを生成する。
+5. `config/local.mk`に自分の環境を書き、`make runtime-build`を実行する。Stage A → P4Runtime Server → TargetConfig → Stage Bをまとめて行う（[RUNTIME_BUILD_PROCEDURE.md](RUNTIME_BUILD_PROCEDURE.md)）。
 6. `make host-test`を実行する。入力を渡さない試験は`NOT RUN`と表示される。
-7. `scripts/install_p4runtime.sh`でpackage、matching Server、Server YAMLを新規stageへ転送し、KR260上の`target/install_runtime_remote.sh`で標準installする。標準installでは次を行う:
+7. `make runtime-install`で、KR260へ標準installする（[RUNTIME.md](RUNTIME.md)）。標準installでは次を行う:
    - PL load
    - GEM APPLY/rearm
    - audit
    - TableReset
    - Server起動
-
-   Host側では`TARGET_HOST`、`TARGET_USER`、`MGMT_IFACE`（KR260側のUSB管理interface名）、`P4RUNTIME_PYTHON`を指定する。手順と環境変数は[RUNTIME.md](RUNTIME.md)。
 8. 公式p4runtime-shell 0.0.6で`forwarding` tableを操作し（[p4runtime/client/README.md](p4runtime/client/README.md)）、`p4fab-stats`でstatisticsを確認する。
 
 ```bash
@@ -81,23 +79,12 @@ cd p4fab_kr260_rc5
 git submodule status          # third_party/verilog-ethernet 77320a9471d19c7dd383914bc049e02d9f4f1ffb
 cp config/local.mk.example config/local.mk
 $EDITOR config/local.mk
-make check-tools runtime-build-inputs                                   # Stage A
-p4runtime/scripts/build_server.sh --driver-root build/software/driver \
-  --output /path/to/server-build --fetch                                # Server（初回は--fetch）
-p4runtime/scripts/generate_target_config.sh --build-dir build \
-  --server /path/to/server-build/vnp4rs \
-  --server-identity /path/to/server-build/BUILD-IDENTITY.txt \
-  --qemu /path/to/qemu-aarch64 \
-  --output /path/to/targetconfig                                        # TargetConfig
-P4FAB_TARGET_CONFIG=/path/to/targetconfig/target-config.json make runtime   # Stage B
-TARGET_HOST=<kr260-management-host> TARGET_USER=ubuntu \
-  MGMT_IFACE=<kr260-usb-management-interface> \
-  TARGET_STAGE_DIR=/tmp/p4fab-p4runtime-<run-id> \
-  P4RUNTIME_PYTHON=/path/to/p4runtime-shell-venv/bin/python \
-  scripts/install_p4runtime.sh --package build/five-port/runtime/release \
-  --server /path/to/server-build/vnp4rs --server-sha256 <64-hex> \
-  --server-config /path/to/server.yaml --grpc-addr <kr260-address>:50051   # 標準install
+cp /path/to/my_program.p4 p4/main.p4     # 自分のP4を使う場合
+make runtime-build                       # build。KR260へは接続しない
+make runtime-install                     # KR260へinstallし、FPGAをloadする
 ```
+
+各段を1つずつ実行する手順も、そのまま使える（[RUNTIME_BUILD_PROCEDURE.md](RUNTIME_BUILD_PROCEDURE.md)）。
 
 標準installはLinux kernel/FIT、BootFW、QSPI、production boot設定を変更しない。FPGA runtimeはvolatileであり、reboot後は新しいstageから再度標準installする。
 
