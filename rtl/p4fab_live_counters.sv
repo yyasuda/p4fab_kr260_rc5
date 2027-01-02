@@ -6,6 +6,9 @@ module p4fab_live_counters #(
   input  logic                        clk,
   input  logic                        aresetn,
   input  logic                        clear,
+  // Start a new interval: the live values restart from the events of this edge instead of from zero.
+  // Asserted together with the SNAPSHOT of the ending interval, so every event is in exactly one interval.
+  input  logic                        restart,
 
   input  logic [NUM_PORTS-1:0]        ingress_tvalid,
   input  logic [NUM_PORTS-1:0]        ingress_tready,
@@ -36,6 +39,11 @@ module p4fab_live_counters #(
     keep_byte_count = keep[0] + keep[1] + keep[2] + keep[3];
   endfunction
 
+  // The value that an event of this edge adds to.
+  function automatic [63:0] base(input logic [63:0] live);
+    base = restart ? 64'd0 : live;
+  endfunction
+
   always_ff @(posedge clk or negedge aresetn) begin
     if (!aresetn) begin
       ingress_packets <= '0;
@@ -56,22 +64,33 @@ module p4fab_live_counters #(
       for (int p = 0; p < NUM_PORTS; p++)
         egress_frame_bytes[p] <= '0;
     end else begin
+      if (restart) begin
+        // The events below override these values.  egress_frame_bytes is kept: a frame that is still
+        // in progress counts with all its bytes in the interval in which it completes.
+        ingress_packets <= '0;
+        ingress_bytes   <= '0;
+        egress_packets  <= '0;
+        egress_bytes    <= '0;
+        p4_drop_packets <= '0;
+        recirc_drop_packets <= '0;
+      end
+
       for (int p = 0; p < NUM_PORTS; p++) begin
         if (ingress_tvalid[p] && ingress_tready[p] && ingress_tlast[p]) begin
-          ingress_packets[p*64 +: 64] <= ingress_packets[p*64 +: 64] + 64'd1;
-          ingress_bytes[p*64 +: 64] <= ingress_bytes[p*64 +: 64] +
+          ingress_packets[p*64 +: 64] <= base(ingress_packets[p*64 +: 64]) + 64'd1;
+          ingress_bytes[p*64 +: 64] <= base(ingress_bytes[p*64 +: 64]) +
                                               ingress_packet_length[p*16 +: 16];
         end
 
         if (EGRESS_COMMIT_MODE && egress_commit_valid[p]) begin
-          egress_packets[p*64 +: 64] <= egress_packets[p*64 +: 64] + 64'd1;
-          egress_bytes[p*64 +: 64] <= egress_bytes[p*64 +: 64] +
+          egress_packets[p*64 +: 64] <= base(egress_packets[p*64 +: 64]) + 64'd1;
+          egress_bytes[p*64 +: 64] <= base(egress_bytes[p*64 +: 64]) +
                                       egress_commit_bytes;
           egress_frame_bytes[p] <= '0;
         end else if (!EGRESS_COMMIT_MODE && egress_tvalid[p] && egress_tready[p]) begin
           if (egress_tlast[p]) begin
-            egress_packets[p*64 +: 64] <= egress_packets[p*64 +: 64] + 64'd1;
-            egress_bytes[p*64 +: 64] <= egress_bytes[p*64 +: 64] +
+            egress_packets[p*64 +: 64] <= base(egress_packets[p*64 +: 64]) + 64'd1;
+            egress_bytes[p*64 +: 64] <= base(egress_bytes[p*64 +: 64]) +
                                         egress_frame_bytes[p] +
                                         keep_byte_count(egress_tkeep[p*4 +: 4]);
             egress_frame_bytes[p] <= '0;
@@ -83,9 +102,9 @@ module p4fab_live_counters #(
       end
 
       if (p4_drop_pulse)
-        p4_drop_packets <= p4_drop_packets + 64'd1;
+        p4_drop_packets <= base(p4_drop_packets) + 64'd1;
       if (recirc_drop_pulse)
-        recirc_drop_packets <= recirc_drop_packets + 64'd1;
+        recirc_drop_packets <= base(recirc_drop_packets) + 64'd1;
     end
   end
 endmodule

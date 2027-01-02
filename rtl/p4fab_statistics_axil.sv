@@ -32,15 +32,16 @@ module p4fab_statistics_axil #(
   input  logic [63:0]                 shadow_p4_drop_packets,
   input  logic [63:0]                 shadow_recirc_drop_packets,
 
+  // CONTROL 01: snapshot.  10: clear.  11: snapshot and restart on the same edge.
   output logic                        snapshot_pulse,
-  output logic                        clear_pulse
+  output logic                        clear_pulse,
+  output logic                        restart_pulse
 );
   logic                  aw_stored;
   logic [ADDR_WIDTH-1:0] awaddr_stored;
   logic                  w_stored;
   logic [31:0]           wdata_stored;
   logic [3:0]            wstrb_stored;
-  logic                  clear_pending;
 
   wire aw_fire = s_axi_awvalid && s_axi_awready;
   wire w_fire  = s_axi_wvalid && s_axi_wready;
@@ -104,15 +105,11 @@ module p4fab_statistics_axil #(
       s_axi_bvalid  <= 1'b0;
       snapshot_pulse <= 1'b0;
       clear_pulse    <= 1'b0;
-      clear_pending  <= 1'b0;
+      restart_pulse  <= 1'b0;
     end else begin
       snapshot_pulse <= 1'b0;
       clear_pulse    <= 1'b0;
-
-      if (clear_pending) begin
-        clear_pulse   <= 1'b1;
-        clear_pending <= 1'b0;
-      end
+      restart_pulse  <= 1'b0;
 
       if (s_axi_bvalid && s_axi_bready)
         s_axi_bvalid <= 1'b0;
@@ -127,7 +124,7 @@ module p4fab_statistics_axil #(
             2'b10: clear_pulse <= 1'b1;
             2'b11: begin
               snapshot_pulse <= 1'b1;
-              clear_pending  <= 1'b1;
+              restart_pulse  <= 1'b1;
             end
             default: ;
           endcase

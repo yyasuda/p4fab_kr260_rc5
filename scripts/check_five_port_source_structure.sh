@@ -27,6 +27,9 @@ require "12'h008: read_register = shadow_recirc_drop_packets\\[31:0\\]" "$stats_
 require "12'h00c: read_register = shadow_recirc_drop_packets\\[63:32\\]" "$stats_rtl"
 require "12'h010: read_register = shadow_p4_drop_packets\\[31:0\\]" "$stats_rtl"
 require '\.recirc_drop_pulse\(recirc_drop_pulse\)' "$root_dir/rtl/five_port/p4fab_packet_fabric_5port.sv"
+# CONTROL=3 starts a new interval on the SNAPSHOT edge (sim/statistics_interval).
+require '\.restart\(restart_pulse\)' "$root_dir/rtl/five_port/p4fab_packet_fabric_5port.sv"
+require '\.restart_pulse\(restart_pulse\)' "$root_dir/rtl/five_port/p4fab_packet_fabric_5port.sv"
 require 'P4FAB_STATS_ABI_VERSION "five-port-v2"' "$root_dir/tools/statistics_runtime/stats_abi.h"
 require 'P4FAB_STATS_RECIRC_DROP_PACKETS_LOW 0x008u' "$root_dir/tools/statistics_runtime/stats_abi.h"
 require '^expect statistics_abi_version five-port-v2$' "$root_dir/scripts/verify_statistics_abi.sh"

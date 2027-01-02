@@ -82,7 +82,7 @@ module p4fab_packet_fabric_5port_dfx #(
   logic [9:0] raw_m_axis_tuser_ingress_port;
   logic [14:0] raw_m_axis_tdest_egress_port;
   logic gem1_drop_frame_pulse, gem0_drop_frame_pulse;
-  logic snapshot_pulse, clear_pulse;
+  logic snapshot_pulse, clear_pulse, restart_pulse;
   logic [79:0] ingress_packet_length;
   logic [319:0] live_ingress_packets, live_ingress_bytes;
   logic [319:0] live_egress_packets, live_egress_bytes;
@@ -218,7 +218,7 @@ module p4fab_packet_fabric_5port_dfx #(
     .drop_frame_pulse(gem0_drop_frame_pulse));
 
   p4fab_live_counters #(.NUM_PORTS(5)) live_counters_inst (
-    .clk(aclk), .aresetn(aresetn), .clear(clear_pulse),
+    .clk(aclk), .aresetn(aresetn), .clear(clear_pulse), .restart(restart_pulse),
     .ingress_tvalid(s_axis_tvalid), .ingress_tready(s_axis_tready),
     .ingress_tlast(s_axis_tlast),
     .ingress_packet_length(ingress_packet_length),
@@ -260,5 +260,6 @@ module p4fab_packet_fabric_5port_dfx #(
     .shadow_egress_packets(shadow_egress_packets),
     .shadow_egress_bytes(shadow_egress_bytes),
     .shadow_p4_drop_packets(shadow_p4_drop_packets), .shadow_recirc_drop_packets(64'd0),
-    .snapshot_pulse(snapshot_pulse), .clear_pulse(clear_pulse));
+    .snapshot_pulse(snapshot_pulse), .clear_pulse(clear_pulse),
+    .restart_pulse(restart_pulse));
 endmodule

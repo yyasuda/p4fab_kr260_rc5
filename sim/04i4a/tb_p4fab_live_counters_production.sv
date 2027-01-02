@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 module tb_p4fab_live_counters_production;
-  logic clk=0, resetn=0, clear=0, drop=0, rdrop=0;
+  logic clk=0, resetn=0, clear=0, restart=0, drop=0, rdrop=0;
   logic [2:0] iv,ir,il,ev,er,el; logic [47:0] length; logic [11:0] keep;
   logic [191:0] ip,ib,ep,eb; logic [63:0] dp, rp;
   integer pass_count=0;
@@ -11,7 +11,7 @@ module tb_p4fab_live_counters_production;
   endtask
   task automatic tick; begin @(posedge clk); #1; end endtask
   p4fab_live_counters #(.NUM_PORTS(3)) dut(
-    .clk(clk),.aresetn(resetn),.clear(clear),
+    .clk(clk),.aresetn(resetn),.clear(clear),.restart(restart),
     .ingress_tvalid(iv),.ingress_tready(ir),.ingress_tlast(il),
     .ingress_packet_length(length),.egress_tvalid(ev),.egress_tready(er),
     .egress_tlast(el),.egress_tkeep(keep),.p4_drop_pulse(drop),.recirc_drop_pulse(rdrop),
@@ -40,7 +40,12 @@ module tb_p4fab_live_counters_production;
     dut.recirc_drop_packets=64'h0000_0000_ffff_ffff;rdrop=1;tick();rdrop=0;check(rp==64'h0000_0001_0000_0000,"carry from bit 31 to bit 32");
     dut.recirc_drop_packets='1;rdrop=1;tick();rdrop=0;check(rp==0,"64-bit wrap");
     rdrop=1;tick();clear=1;tick();rdrop=0;clear=0;tick();check({ip,ib,ep,eb,dp,rp}=='0,"CLEAR wins over a Recirc drop pulse");
+    rdrop=1;tick();check(rp==1,"Recirc drop before a restart");
+    restart=1;drop=1;iv=1;il=1;length=60;ev=1;el=1;keep=4'h7;tick();restart=0;rdrop=0;drop=0;iv=0;il=0;ev=0;el=0;
+    check(rp==1&&dp==1&&ip[63:0]==1&&ib[63:0]==60&&ep[63:0]==1&&eb[63:0]==3,"restart begins with the events of its own edge");
+    ev=1;keep=4'hf;tick();restart=1;tick();restart=0;keep=4'h1;el=1;tick();ev=0;el=0;keep=0;
+    check(ep[63:0]==1&&eb[63:0]==9&&{rp,dp,ip}=='0,"frame across a restart counts all its bytes once; idle counters restart from zero");
     rdrop=1;tick();rdrop=0;resetn=0;#1;check(rp==0,"reset clears the Recirc drop counter");
-    $display("ALL TESTS PASS: %0d/16",pass_count);$finish;
+    $display("ALL TESTS PASS: %0d/19",pass_count);$finish;
   end
 endmodule

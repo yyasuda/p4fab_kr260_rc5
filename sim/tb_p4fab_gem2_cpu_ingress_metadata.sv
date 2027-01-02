@@ -97,7 +97,7 @@ module tb_p4fab_gem2_cpu_ingress_metadata;
   // Preserve the production statistics distinction: endpoint slot 2 is CPU,
   // The CPU remains statistics endpoint slot 2 while its RC2 fabric ID is 7.
   p4fab_live_counters #(.NUM_PORTS(3)) u_live_counters (
-    .clk, .aresetn, .clear(1'b0),
+    .clk, .aresetn, .clear(1'b0), .restart(1'b0),
     .ingress_tvalid({cpu_tvalid, 2'b00}),
     .ingress_tready({cpu_tready, 2'b00}),
     .ingress_tlast({cpu_tlast, 2'b00}),

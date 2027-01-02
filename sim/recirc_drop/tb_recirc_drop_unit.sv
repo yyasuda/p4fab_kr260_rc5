@@ -15,7 +15,7 @@ module tb_recirc_drop_unit;
   p4fab_recirc_frame_store_32 store(.clk(clk),.aresetn(resetn),.s_tdata(md[191:160]),.s_tkeep(mk[23:20]),.s_tvalid(mv[5]),.s_tready(mr[5]),.s_tlast(ml[5]),.s_meta({9'd1,cnt}),.s_timestamp(64'd0),
     .m_meta(om),.m_timestamp(),.m_packet_length(olen),.mc_reserve(rsv[5]),.mc_reserve_ready(rrdy[5]),.mc_reserved(rsvd[5]),.mc_commit(com[5]),.mc_abort(abt[5]),.mc_capture_complete(cc[5]),.mc_capture_error(ce[5]),
     .m_tdata(od),.m_tkeep(ok),.m_tvalid(ov),.m_tready(drain),.m_tlast(ol));
-  p4fab_live_counters #(.NUM_PORTS(5),.EGRESS_COMMIT_MODE(1'b1)) live(.clk(clk),.aresetn(resetn),.clear(clear),.ingress_tvalid('0),.ingress_tready('0),.ingress_tlast('0),.ingress_packet_length('0),
+  p4fab_live_counters #(.NUM_PORTS(5),.EGRESS_COMMIT_MODE(1'b1)) live(.clk(clk),.aresetn(resetn),.clear(clear),.restart(1'b0),.ingress_tvalid('0),.ingress_tready('0),.ingress_tlast('0),.ingress_packet_length('0),
     .egress_tvalid('0),.egress_tready('0),.egress_tlast('0),.egress_tkeep('0),.egress_commit_valid(cv[4:0]),.egress_commit_bytes(cb),.p4_drop_pulse(1'b0),.recirc_drop_pulse(pulse),
     .ingress_packets(),.ingress_bytes(),.egress_packets(),.egress_bytes(),.p4_drop_packets(p4drop),.recirc_drop_packets(rdrop));
   logic snap=0; logic [63:0] srdrop, sp4drop;

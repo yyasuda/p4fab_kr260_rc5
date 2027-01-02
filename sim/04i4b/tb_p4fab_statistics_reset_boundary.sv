@@ -1,7 +1,7 @@
 `timescale 1ns/1ps
 module tb_p4fab_statistics_reset_boundary;
   logic clk=0, data_aresetn=0, control_async_aresetn=0, stats_axi_aresetn;
-  logic clear_pulse,snapshot_pulse;
+  logic clear_pulse,snapshot_pulse,restart_pulse;
   logic [2:0] iv,ir,il,ev,er,el; logic [47:0] length; logic [11:0] keep;
   logic [191:0] lip,lib,lep,leb,sip,sib,sep,seb; logic [63:0] ldrop,sdrop;
   logic [11:0] awaddr,araddr; logic awvalid,awready,wvalid,wready,bvalid,bready;
@@ -42,7 +42,7 @@ module tb_p4fab_statistics_reset_boundary;
   p4fab_reset_sync reset_sync(.clk(clk),.async_aresetn(control_async_aresetn),
                                .sync_aresetn(stats_axi_aresetn));
   p4fab_live_counters #(.NUM_PORTS(3)) live(
-    .clk(clk),.aresetn(data_aresetn),.clear(clear_pulse),
+    .clk(clk),.aresetn(data_aresetn),.clear(clear_pulse),.restart(restart_pulse),
     .ingress_tvalid(iv),.ingress_tready(ir),.ingress_tlast(il),
     .ingress_packet_length(length),.egress_tvalid(ev),.egress_tready(er),
     .egress_tlast(el),.egress_tkeep(keep),.p4_drop_pulse(1'b0),.recirc_drop_pulse(rdrop),
@@ -65,7 +65,7 @@ module tb_p4fab_statistics_reset_boundary;
     .s_axi_rready(rready),.shadow_ingress_packets(sip),
     .shadow_ingress_bytes(sib),.shadow_egress_packets(sep),
     .shadow_egress_bytes(seb),.shadow_p4_drop_packets(sdrop),.shadow_recirc_drop_packets(srdrop),
-    .snapshot_pulse(snapshot_pulse),.clear_pulse(clear_pulse));
+    .snapshot_pulse(snapshot_pulse),.clear_pulse(clear_pulse),.restart_pulse(restart_pulse));
   initial begin
     iv=0;ir='1;il=0;length=0;ev=0;er='1;el=0;keep=0;
     awaddr=0;awvalid=0;wdata=0;wstrb=0;wvalid=0;bready=1;
@@ -109,7 +109,7 @@ module tb_p4fab_statistics_reset_boundary;
 
     ingress_event(67);axil_write(3);repeat(4)@(posedge clk);
     axil_read(12'h020,rd);
-    check(rd==1&&lip=='0,"CONTROL 11 snapshots then clears live on following edge");
+    check(rd==1&&lip=='0,"CONTROL 11 snapshots and restarts live from zero when nothing counts on that edge");
 
     ingress_event(4);
     fork
@@ -120,7 +120,7 @@ module tb_p4fab_statistics_reset_boundary;
     awvalid=0;wvalid=0;control_async_aresetn=0;#1;
     $display("near-reset state snapshot=%b clear=%b bvalid=%b rvalid=%b",
              snapshot_pulse,clear_pulse,bvalid,rvalid);
-    check(snapshot_pulse===1'b0&&clear_pulse===1'b0&&
+    check(snapshot_pulse===1'b0&&clear_pulse===1'b0&&restart_pulse===1'b0&&
           bvalid===1'b0&&rvalid===1'b0,
           "protocol reset near command leaves defined state");
     control_async_aresetn=1;repeat(4)@(posedge clk);
@@ -135,7 +135,7 @@ module tb_p4fab_statistics_reset_boundary;
     axil_read(12'h010,rd);axil_read(12'h014,hi);check({hi,rd}==0,"P4 drop at 0x010/0x014 is separate");
     axil_read(12'h004,rd);axil_read(12'h018,hi);check(rd==0&&hi==0,"remaining reserved words read zero");
     axil_write(3);repeat(4)@(posedge clk);axil_read(12'h008,rd);
-    check(rd==1&&lrdrop==0,"CONTROL 11 snapshots and then clears the Recirc drop counter");
+    check(rd==1&&lrdrop==0,"CONTROL 11 snapshots and restarts the Recirc drop counter");
     axil_write(1);repeat(2)@(posedge clk);axil_read(12'h008,rd);axil_read(12'h00c,hi);check({hi,rd}==0,"SNAPSHOT after CLEAR reads zero");
     live.recirc_drop_packets=5;axil_write(1);repeat(2)@(posedge clk);data_aresetn=0;#1;
     check(lrdrop==0&&srdrop==0,"packet reset clears the live and shadow Recirc drop counter");

@@ -126,7 +126,7 @@ module tb_p4fab_packet_fabric_statistics;
     send_frame(0,1,4,1,4'hf);repeat(2)@(posedge clk);
     axil_write(0,3);repeat(5)@(posedge clk);
     check(dut.live_ingress_packets=='0 && dut.live_egress_packets=='0,
-          "SNAPSHOT+CLEAR clears live on following counter edge");
+          "SNAPSHOT+CLEAR restarts live from zero when nothing counts on that edge");
     read64(12'h020,value);check(value==1,"SNAPSHOT+CLEAR preserves pre-clear ingress shadow");
     read64(12'h030,value);check(value==0,"unrelated shadow banks reflect current interval");
     read64(12'h050,value);check(value==1,"SNAPSHOT+CLEAR preserves pre-clear egress shadow");
