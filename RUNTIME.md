@@ -140,7 +140,7 @@ RC5.2のpackageへ戻すときも、標準installを使う。ただしRC5.2で�
 
 ## 標準install
 
-`make runtime-build`で作った完成品は、`make runtime-install`で導入する（[RUNTIME_BUILD_PROCEDURE.md](RUNTIME_BUILD_PROCEDURE.md)「標準の操作」）。中では、下記の`scripts/install_p4runtime.sh`を1回だけ実行する。以下は、その内容と、直接実行するときの手順である。
+`make runtime-build`で作った完成品は、`make runtime-install`で導入する（[RUNTIME_BUILD_PROCEDURE.md](RUNTIME_BUILD_PROCEDURE.md)「標準の操作」）。中では、同じpackage IDのreleaseを転送前に確認してから、下記の`scripts/install_p4runtime.sh`を1回だけ実行する。直接実行した場合は、この確認はない（`p4fab-load`が、Server停止とPREPAREの後に確認する）。以下は、その内容と、直接実行するときの手順である。
 
 Host側で次を用意する。
 

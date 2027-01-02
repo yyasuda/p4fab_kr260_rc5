@@ -57,7 +57,7 @@ ERROR: [xilinx.com:ip:vitis_net_p4:2.5-0] vitis_net_p4_core: P4 COMPILER ERROR:
 P4FAB_RUNTIME_BUILD_FAIL stage=stage-a rc=2 log=<log>
 ```
 
-`make runtime-install`は、完成品を`scripts/install_p4runtime.sh`（`RUNTIME.md`「標準install」）へ渡す。buildはしない。今のP4、source、設定に対応する完成品がない場合と、完成品が壊れている場合は、KR260へ何も送らずに止まる。失敗しても、自動ではやり直さない。**実行のたびにFPGAをloadし直す。** 同じ完成品は、再buildせずに何度でもinstallできる（評価licenseの48時間制限で止まった後や、再起動の後など）。
+`make runtime-install`は、完成品を`scripts/install_p4runtime.sh`（`RUNTIME.md`「標準install」）へ渡す。buildはしない。今のP4、source、設定に対応する完成品がない場合と、完成品が壊れている場合は、KR260へ何も送らずに止まる。次に、同じpackage IDのreleaseがKR260にあるかを、SSHで読むだけの確認で調べ、問題があれば転送前に止まる（下記「転送前の確認」）。失敗しても、自動ではやり直さない。**実行のたびにFPGAをloadし直す。** 同じ完成品は、再buildせずに何度でもinstallできる（評価licenseの48時間制限で止まった後や、再起動の後など）。
 
 ### 設定
 
@@ -80,17 +80,44 @@ Server buildは、固定したupstream sourceと、`Cargo.lock`にあるcrateを
 |---|---|
 | なし、fileの時刻だけ、文書（`*.md`） | なし。完成品を照合して終わる |
 | P4、RTL、Tcl、XDC、submodule、table/statistics tool、`VIVADO_SETTINGS`、`CROSS_COMPILE`、generation | Stage Aから |
-| Server patch、`build_server.sh` | Serverから |
-| TargetConfigの生成・照合script | TargetConfigから |
-| `runtime/`、package作成script、`P4FAB_PACKAGE_REVISION` | Stage Bだけ |
+| Server patch、`build_server.sh`、`RUST_ENV`、`RUSTUP_TOOLCHAIN` | Serverから |
+| TargetConfigの生成・照合script、`QEMU_AARCH64`、`AARCH64_SYSROOT` | TargetConfigから |
+| `runtime/`、package作成script、`P4FAB_PACKAGE_REVISION`、`BOOTGEN`、`FIVE_PORT_FIT_CONFIGURATION` | Stage Bだけ |
+| `P4FAB_SOURCE_COMMIT`、`P4FAB_VERILOG_ETHERNET_COMMIT`、`P4FAB_SOURCE_DATE_EPOCH`を自分で指定 | Stage Bだけ |
 | `SERVER_CONFIG`の内容 | なし。新しい完成品だけを作る |
+| `SERVER_UPSTREAM`、`SERVER_FETCH`、`JOBS`、KR260の設定 | なし |
 
 - P4を元に戻すと、前の完成品がそのまま使われる。
 - 完成品は上書きされない。壊れた完成品と、途中で止まった段の出力は、`*.old-<時刻>`へ名前を変えて残し、作り直す。不要になったら手で消す。
 - 完成品ができた後は、対応する`work-<id>/`を消してもよい（1つで数百MB）。
-- Vivado、Rust、QEMUなどのtool本体の中身は、入力に含めない。同じpathのtoolを入れ替えたときは、`RUNTIME_ROOT`を変えてbuildする。
+- makeの引数や環境変数で設定を変えてbuildしたときは、`make runtime-install`にも同じ値を渡す。`config/local.mk`に書けば、両方に効く。
+- `SERVER_UPSTREAM`と`SERVER_FETCH`は、取得の方法だけを変える。Server sourceは固定のcommit ID、crateは`Cargo.lock`のchecksumで確認するので、どこから取得しても内容は同じである。
+- packageの`source_commit`は、buildしたときのcommitである。その後に文書だけをcommitしても、入力が同じなら完成品をそのまま使い、記録も変えない（`NOTE: built at commit …`と表示する）。今のcommitを記録したいときは、`P4FAB_SOURCE_COMMIT`で指定する。Stage Bだけをやり直すが、package IDは同じなので、前のものを入れたKR260ではrevisionも上げる。
+- Vivado、Rust、QEMUなどのtool本体の中身と、`RUSTFLAGS`などtoolが直接読む環境変数、licenseの種類は、入力に含めない。同じpathのtoolを入れ替えたときや、評価licenseから正規のlicenseに変えたときは、`RUNTIME_ROOT`を変えてbuildする。
 - 既定の置き場所は`build/`の下なので、`make distclean`で完成品も消える。残しておく場合は、`RUNTIME_ROOT`をrepositoryの外に置くか、`complete-<id>/`をcopyする。
-- **P4のコメントだけを直したときや、同じP4をbuildし直したときは、package IDが前と同じになることがある。** package IDは5つの入力（下記「Stage B」）だけで決まり、packageのほかのfileは含まないためである。同じIDで中身の違うpackageが入っているKR260では、`make runtime-install`は何も変えずに止まる。`config/local.mk`に`P4FAB_PACKAGE_REVISION ?= 11`（次の番号）と書き、`make runtime-build`（Stage Bだけで終わる）と`make runtime-install`を実行する。手元に同じIDの別の完成品があれば、build時に`NOTE`を表示する。Server YAMLだけを変えたときも、同じようにrevisionを上げる。
+
+### 転送前の確認と、package IDの重複
+
+`make runtime-install`は、KR260の`~/p4fab-runtime/releases/<package ID>`を最初に調べる。まだない場合と、同じpackageが壊れずに入っている場合だけ先へ進む。それ以外は、何も送らず、Serverも止めずに終わる。
+
+| 表示 | 意味 | 対処 |
+|---|---|---|
+| `already has other files under the package ID` | 同じIDで中身の違うpackageがある | 下記のとおり、revisionを上げる |
+| `cannot be used: damaged …` | `SHA256SUMS`がない・空、またはfileが壊れている | KR260のstorageを確認する。直すまでinstallしない |
+| `cannot be used: unusable …` | 途中のdirectoryが読めない、書けない、symbolic linkである | 表示されたpathの所有者と権限を直す |
+| `could not be asked over SSH`、`gave no clear answer` | SSHの失敗など。状態は不明 | SSHで接続できることを確認し、やり直す |
+
+**P4のコメントだけを直したときや、同じP4をbuildし直したときは、package IDが前と同じになることがある。** package IDは5つの入力（下記「Stage B」）だけで決まり、packageのほかのfileは含まないためである。このときは、`config/local.mk`に次の番号を書く（すでに行があれば書き換える）。
+
+```make
+P4FAB_PACKAGE_REVISION ?= 11
+```
+
+```bash
+make runtime-build && make runtime-install     # buildはStage Bだけで終わる
+```
+
+手元に同じIDの別の完成品があれば、build時にも`NOTE`を表示する。Server YAMLだけを変えたときも、同じようにrevisionを上げる。YAMLと保存済みServerの照合は、転送後、Serverを止める前に、KR260側のloaderが行う。
 
 ## Stage A：matching入力の生成
 

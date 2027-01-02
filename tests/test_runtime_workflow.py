@@ -50,14 +50,15 @@ generate_target_config.sh)
   sha256sum vnp4rs libvitisnetp4drv.so main.json p4fab.p4info.json > inputs.sha256; touch inputs.txt summary.txt p4info-check.log; echo "tc $p4 $(date +%N)" > target-config.json   # the real one differs every time, too
   step targetconfig; echo P4FAB_TARGETCONFIG_PASS;;
 package_five_port_runtime.sh)
-  s=$2/../software; p=$2/../p4; o=$3; mkdir -p "$o"; cp "$s/driver/lib/libvitisnetp4drv.a" "$s/driver/include/vitis_net_p4_core_defs.h" "$p/p4info/p4fab.p4info.json" "$p/vivado_project/ip/vitis_net_p4_core/main.json" "$T/src/p4/main.p4" "$1/runtime/five_port/common_07d5k.sh" "$o/"
+  s=$2/../software; p=$2/../p4; o=$3; mkdir -p "$o"; cp "$s/driver/lib/libvitisnetp4drv.a" "$s/driver/include/vitis_net_p4_core_defs.h" "$p/p4info/p4fab.p4info.json" "$p/vivado_project/ip/vitis_net_p4_core/main.json" "$T/src/p4/main.p4" "$1/runtime/five_port/common_07d5k.sh" "$o/"; echo reset > "$o/table_reset"
   cp "$P4FAB_TARGET_CONFIG" "$o/target-config.json"; cp "$2/artifacts/p4fab_five_port.bit" "$o/p4fab_kr260.bit.bin"
-  printf 'package_revision=%s\npackage_id=%s-r%s\nsource_commit=%s\np4_source_sha256=%s\ndriver_library_sha256=%s\ntarget_config_sha256=%s\nmain_json_sha256=%s\nbitstream_sha256=%s\np4info_sha256=%s\n' "$P4FAB_PACKAGE_REVISION" "$(sha "$o/target-config.json")" "$P4FAB_PACKAGE_REVISION" "$P4FAB_SOURCE_COMMIT" "$p4" \
+  printf 'package_revision=%s\npackage_id=%s-r%s\nsource_commit=%s\nverilog_ethernet_commit=%s\np4_source_sha256=%s\ndriver_library_sha256=%s\ntarget_config_sha256=%s\nmain_json_sha256=%s\nbitstream_sha256=%s\np4info_sha256=%s\n' "$P4FAB_PACKAGE_REVISION" "$(sha "$o/target-config.json")" "$P4FAB_PACKAGE_REVISION" "$P4FAB_SOURCE_COMMIT" "$P4FAB_VERILOG_ETHERNET_COMMIT" "$p4" \
     "$(sha "$o/libvitisnetp4drv.a")" "$(sha "$o/target-config.json")" "$(sha "$o/main.json")" "$(sha "$o/p4fab_kr260.bit.bin")" "$(sha "$o/p4fab.p4info.json")" > "$o/runtime-manifest"
-  (cd "$o"; find . -type f ! -name SHA256SUMS ! -name .complete -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS); touch "$o/.complete"; step stage-b; echo FIVE_PORT_RUNTIME_PACKAGE_PASS;;
+  (cd "$o"; find . -type f ! -name SHA256SUMS ! -name .complete -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS); touch "$o/.complete"; echo "$BOOTGEN" >> "$T/args"; step stage-b; echo FIVE_PORT_RUNTIME_PACKAGE_PASS;;
 verify_p4_provenance.sh) ;;
 install_p4runtime.sh) echo "$TARGET_USER@$TARGET_HOST $MGMT_IFACE $P4RUNTIME_PYTHON $TARGET_STAGE_DIR $*" >> "$T/args"; step install;;
-ssh) echo "$*" >> "$T/ssh"; [[ ! -e $T/ssh-fails ]] || exit 255; cat "$T/installed" 2>/dev/null || true;;
+ssh) echo "$*" >> "$T/ssh"; [[ ! -e $T/ssh-fails ]] || exit 255; cat "$T/noise" 2>/dev/null || true
+  [[ ! -e $T/ssh-silent ]] || exit 0; HOME=$T/kr260 exec bash -c "${*: -1}";;   # what sshd does, in a directory that stands for the KR260
 rustc) echo "rustc 1.90.0 (test)";;
 cargo) echo "cargo 1.90.0 (test)";;
 *) echo "forbidden: $name" >> "$T/calls"; exit 99;;
@@ -91,7 +92,8 @@ class Workflow(unittest.TestCase):
         (self.src / "config/local.mk").write_text(LOCAL)
         self.bin = self.t / "bin"
         self.bin.mkdir()
-        # scp and vivado must never be reached; ssh only for reading the SHA256SUMS of the same package ID
+        (self.t / "kr260").mkdir()
+        # scp and vivado must never be reached; ssh only for the read-only question about the package ID
         for p in [self.bin / n for n in ("build-make", "rustc", "cargo", "ssh", "scp", "vivado", "qemu-aarch64",
                                          "protoc", "aarch64-linux-gnu-gcc")] + [self.src / n for n in (
                 "p4runtime/scripts/build_server.sh", "p4runtime/scripts/generate_target_config.sh",
@@ -194,7 +196,67 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.build("P4FAB_PACKAGE_REVISION=11")[1], STAGES[3:])
         self.refused("P4FAB_PACKAGE_REVISION=12")
         self.assertEqual(self.build("VIVADO_SETTINGS=/other/settings64.sh")[1], STAGES)
-        self.assertEqual(self.build("JOBS=3", "TARGET_HOST=else")[1], [])
+        self.assertEqual(self.build("JOBS=3", "TARGET_HOST=else", "SERVER_FETCH=0", "SERVER_UPSTREAM=/clone")[1], [])
+
+    def test_what_each_setting_rebuilds(self):
+        """A setting that can change a result never passes with the set of another value, on any way to give it."""
+        shutil.copy2(self.bin / "qemu-aarch64", self.bin / "qemu2")
+        (self.t / "rust.sh").write_text("")
+        (self.t / "sysroot2").mkdir()
+        for setting, want in ((f"RUST_ENV={self.t}/rust.sh", STAGES[1:]), ("RUSTUP_TOOLCHAIN=1.90.0-x86_64-unknown-linux-gnu", STAGES[1:]),
+                              ("QEMU_AARCH64=qemu2", STAGES[2:]), (f"AARCH64_SYSROOT={self.t}/sysroot2", STAGES[2:]),
+                              ("BOOTGEN=/other/bootgen", STAGES[3:]), ("FIVE_PORT_FIT_CONFIGURATION=conf-2", STAGES[3:]),
+                              ("P4FAB_SOURCE_COMMIT=" + "3" * 40, STAGES[3:]), ("P4FAB_VERILOG_ETHERNET_COMMIT=" + "4" * 40, STAGES[3:]),
+                              ("P4FAB_SOURCE_DATE_EPOCH=5", STAGES[3:])):
+            name, value = setting.split("=", 1)
+            with self.subTest(name):
+                shutil.rmtree(self.rt, ignore_errors=True)
+                self.build()
+                self.refused(setting)
+                self.refused(**{name: value})
+                self.assertEqual(self.build(setting)[1], want)
+                self.assertEqual((self.build(**{name: value})[1], self.install(setting)[1]), ([], ["install"]))
+                self.assertEqual(self.build()[1], [])       # the first set is still there
+                package = (self.t / "args").read_text().split("--package ")[-1].split()[0]
+                if "COMMIT" in name:
+                    self.assertIn(value, (Path(package) / "runtime-manifest").read_text())
+
+    def test_commit_of_documents(self):
+        """The package names the commit that was built.  A later commit without an input keeps it, unless a commit is given."""
+        def git(*a):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@invalid", *a], cwd=self.src, check=True, capture_output=True, text=True).stdout.strip()
+        def commit(path):
+            f = self.src / path
+            f.write_text((f.read_text() if f.exists() else "") + "\n# more\n")
+            git("add", "-A"); git("commit", "-qm", path)
+            return git("rev-parse", "HEAD")
+        del self.env["P4FAB_SOURCE_COMMIT"], self.env["P4FAB_VERILOG_ETHERNET_COMMIT"]
+        git("init", "-q")
+        first = commit("README.md")
+        recorded = lambda s: re.search("^source_commit=(.*)", (s / "package/runtime-manifest").read_text(), re.M)[1]
+        self.assertNotIn("NOTE", self.build()[0])
+        one, = self.sets()
+        second = commit("RUNTIME.md")
+        out, calls = self.build()
+        self.assertEqual((calls, recorded(one)), ([], first))
+        self.assertIn(f"NOTE: built at commit {first}", out)
+        self.assertEqual(self.install()[1], ["install"])
+        for how in ("argument", "environment", "local.mk"):  # the current commit, but given: the record must name it
+            with self.subTest(how):
+                shutil.rmtree(self.rt); self.build(P4FAB_SOURCE_COMMIT=first)
+                old, = self.sets()
+                local = self.src / "config/local.mk"
+                if how == "local.mk": local.write_text(LOCAL + f"P4FAB_SOURCE_COMMIT ?= {second}\n")
+                a, k = ([f"P4FAB_SOURCE_COMMIT={second}"] if how == "argument" else []), ({"P4FAB_SOURCE_COMMIT": second} if how == "environment" else {})
+                self.refused(*a, **k)
+                self.assertEqual(self.build(*a, **k)[1], STAGES[3:])
+                new, = [s for s in self.sets() if s != old]
+                self.assertEqual((recorded(old), recorded(new)), (first, second))
+                local.write_text(LOCAL)
+        shutil.rmtree(self.rt); self.build()
+        third = commit("rtl/p4fab_global_timebase.sv")
+        self.assertEqual(self.build()[1], STAGES)
+        self.assertIn(third, [recorded(s) for s in self.sets()])
 
     def test_failure_of_each_stage(self):
         for how in ("fail", "silent"):                      # an exit code, or no PASS line
@@ -317,22 +379,75 @@ class Workflow(unittest.TestCase):
         (self.src / "config/local.mk").unlink()
         self.assertIn("TARGET_HOST TARGET_USER MGMT_IFACE P4RUNTIME_PYTHON", self.refused())
 
-    def test_same_package_id_with_other_files_on_the_kr260(self):
+    def test_release_on_the_kr260(self):
+        """The real preflight script runs in a directory that stands for the KR260.  Only a free place or the same intact package is installed."""
         self.build()
-        sums = (self.sets()[0] / "package/SHA256SUMS").read_text()
-        for installed, ok in ((sums, True), (sums + "x", False), ("", True)):
-            (self.t / "installed").write_text(installed)
-            out, calls = self.install(ok=ok)
-            self.assertEqual(calls, ["install"] if ok else [])
-            self.assertRegex((self.t / "ssh").read_text(), r"\A-- ubuntu@local-host f=p4fab-runtime/releases/[0-9a-f]{64}-r10/SHA256SUMS; \[ ! -e \$f \] \|\| cat \$f\n\Z")
-        (self.t / "installed").write_text("other")
-        self.assertIn("P4FAB_PACKAGE_REVISION ?= 11", self.install(ok=False)[0])
-        (self.t / "ssh-fails").touch()
-        out, calls = self.install(ok=False)
-        self.assertEqual((calls, "Nothing was changed" in out), ([], True))
-        for bad in ("MGMT_IFACE=eth0", "TARGET_HOST=a;b", "TARGET_USER=-x"):
-            self.assertEqual(self.install(bad, ok=False)[1], [])
+        package = self.sets()[0] / "package"
+        pid = re.search("^package_id=(.*)", (package / "runtime-manifest").read_text(), re.M)[1]
+        home = self.t / "kr260"; runtime = home / "p4fab-runtime"; release = runtime / "releases" / pid
+
+        def one(p):
+            try:
+                return str(p), p.lstat().st_mode, p.lstat().st_mtime_ns, sha(p) if p.is_file() else ""
+            except PermissionError:
+                return str(p), "unreadable"
+        def state(): return sorted(map(one, [home, *home.rglob("*")]), key=str)
+        def fresh():
+            for p in [home, *home.rglob("*")]:
+                if p.is_dir() and not p.is_symlink(): p.chmod(0o755)
+            shutil.rmtree(home); home.mkdir()
+        def installed():
+            fresh(); shutil.copytree(package, release); (release / ".complete").unlink(missing_ok=True); (release / "table_reset").chmod(0o755)
+        def sums(): subprocess.run("find . -type f ! -name SHA256SUMS -printf '%P\\n' | sort | xargs sha256sum > ../s && mv ../s SHA256SUMS", shell=True, cwd=release, check=True)
+        def other(): (release / "main.p4").write_text("// other\n"); sums()
+        def damaged(): (release / "p4fab_kr260.bit.bin").write_text("x")
+        def file_missing(): (release / "main.json").unlink()
+        def link(p):
+            def f(): p.rename(home / "moved"); p.symlink_to(home / "moved")
+            return f
+        def as_file(p):
+            def f(): shutil.rmtree(p); p.write_text("x")
+            return f
+        def mode(p, m): return lambda: p.chmod(m)
+
+        good = [("nothing there", fresh, "absent"), ("no releases", lambda: (fresh(), runtime.mkdir()), "absent"),
+                ("other releases only", lambda: (installed(), release.rename(release.with_name("0" * 64 + "-r10"))), "absent"), ("same", lambda: None, "same")]
+        bad = [("other files", other, "P4FAB_PACKAGE_REVISION ?= 11"), ("no manifest", lambda: (release / "SHA256SUMS").unlink(), "SHA256SUMS is missing"),
+               ("empty manifest", lambda: (release / "SHA256SUMS").write_text(""), "SHA256SUMS is empty"), ("no checksum lines", lambda: (release / "SHA256SUMS").write_text("x\n"), "do not match"),
+               ("empty directory", lambda: (shutil.rmtree(release), release.mkdir()), "SHA256SUMS is missing"), ("manifest is a link", link(release / "SHA256SUMS"), "SHA256SUMS is missing"),
+               ("same manifest, damaged file", damaged, "do not match"), ("same manifest, missing file", file_missing, "do not match"), ("table_reset mode", mode(release / "table_reset", 0o644), "not executable"),
+               ("release is a link", link(release), "not a real directory"), ("dangling link", lambda: (shutil.rmtree(release), release.symlink_to("/none")), "not a real directory"), ("release is a file", as_file(release), "not a real directory"),
+               ("releases is a link", link(runtime / "releases"), "not a real directory"), ("root is a link", link(runtime), "not a real directory")]
+        if os.geteuid():
+            bad += [(f"{n} {m:o}", mode(p, m), "cannot be read") for n, p, m in (("manifest", release / "SHA256SUMS", 0), ("release", release, 0), ("releases", release.parent, 0o600),
+                                                                             ("releases", release.parent, 0o300), ("root", runtime, 0), ("home", home, 0))]
+            bad += [("file mode", mode(release / "main.json", 0), "do not match"), ("read-only releases", lambda: (shutil.rmtree(release), release.parent.chmod(0o555)), "not writable")]
+        for ok, cases in ((True, good), (False, bad)):
+            for name, prepare, text in cases:
+                with self.subTest(name):
+                    installed(); prepare(); before = state()
+                    out, calls = self.install(ok=ok)
+                    self.assertEqual(calls, ["install"] if ok else [], out)
+                    self.assertIn(text, out)
+                    if not ok: self.assertIn("Nothing was sent or changed", out)
+                    self.assertEqual(state(), before)        # it only reads
+                    self.assertEqual((self.t / "ssh").read_text(), f"-- ubuntu@local-host bash -s -- {pid} {sha(package / 'SHA256SUMS')}\n")
+        installed()
+        (self.t / "noise").write_text("welcome\n")           # a talking .bashrc is no answer and no problem
+        self.install()
+        for noise in ("P4FAB_RELEASE_CHECK absent\n", "P4FAB_RELEASE_CHECK same\n"):
+            (self.t / "noise").write_text(noise)             # two answers are none
+            self.assertEqual(self.install(ok=False)[1], [])
+        (self.t / "noise").unlink()
+        for problem in ("ssh-silent", "ssh-fails"):
+            (self.t / problem).touch()
+            out, calls = self.install(ok=False)
+            self.assertEqual((calls, "Nothing was sent or changed" in out), ([], True))
+            (self.t / problem).unlink()
+        for wrong in ("MGMT_IFACE=eth0", "TARGET_HOST=a;b", "TARGET_USER=-x"):
+            self.assertEqual(self.install(wrong, ok=False)[1], [])
             self.assertFalse((self.t / "ssh").exists())
+        fresh()
 
     def test_missing_tool_is_found_before_vivado(self):
         for args in (["QEMU_AARCH64=/none"], ["AARCH64_SYSROOT=/none"], ["RUST_ENV=/none"], ["SERVER_CONFIG=/none"]):

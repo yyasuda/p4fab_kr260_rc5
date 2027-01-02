@@ -39,6 +39,11 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 field() { sed -n "s/^$2=//p" "$1" | head -1; }
 
 # ---- input identities ------------------------------------------------------
+# Every setting of the Makefile that can change a result is part of the stage that uses it.  Left out on purpose: JOBS;
+# SERVER_UPSTREAM and SERVER_FETCH (only the way to a source fixed by commit ID and Cargo.lock); everything about the KR260.
+# The two commit IDs and the date are only recorded in the package.  By default they say which commit was built, and a
+# later commit with the same inputs (documents) keeps the finished set.  A value that somebody gives must be used.
+given() { [[ -n ${!1:-} ]] || grep -qsE "^[^#]*\b$1\b" "$root/config/local.mk"; }   # command line, environment or local.mk
 files() { (cd "$root" && find "$@" \( -name .git -o -name __pycache__ \) -prune -o \( -type f -o -type l \) ! -name '*.md' ! -name '*.pyc' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); }
 identities() {  # writes all inputs to file $1 and sets id_a id_s id_t id_b id_f
   local out=$1
@@ -47,9 +52,14 @@ identities() {  # writes all inputs to file $1 and sets id_a id_s id_t id_b id_f
     files Makefile config/default.mk config/platform.mk config/platform-compatibility.env constraints linux-platform p4 rtl tcl tools third_party/verilog-ethernet/rtl
     (cd "$root" && find scripts -maxdepth 1 -type f ! -name 'install_*' ! -name 'test_*' ! -name 'package_*' ! -name 'runtime_workflow.sh' ! -name 'check_p4runtime_connection.py' ! -name 'stage_b_freshness.sh' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
   } > "$out"; id_a=$(sha "$out")
-  { echo "[S] P4Runtime Server"; files p4runtime/server/patches p4runtime/server/PATCHES.sha256 p4runtime/server/prepare_source.sh p4runtime/scripts/build_server.sh; } >> "$out"; id_s=$(sha "$out")
-  { echo "[T] TargetConfig"; files p4runtime/scripts/generate_target_config.sh p4runtime/scripts/check_target_config.py; } >> "$out"; id_t=$(sha "$out")
-  { echo "[B] Stage B"; echo "PACKAGE_REVISION=$PACKAGE_REVISION"; echo "FIT_CONFIGURATION=$FIT_CONFIGURATION"
+  { echo "[S] P4Runtime Server"; echo "RUST_ENV=${RUST_ENV:-}"; echo "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-}"
+    files p4runtime/server/patches p4runtime/server/PATCHES.sha256 p4runtime/server/prepare_source.sh p4runtime/scripts/build_server.sh; } >> "$out"; id_s=$(sha "$out")
+  { echo "[T] TargetConfig"; echo "QEMU_AARCH64=${QEMU_AARCH64:-}"; echo "AARCH64_SYSROOT=${AARCH64_SYSROOT:-}"
+    files p4runtime/scripts/generate_target_config.sh p4runtime/scripts/check_target_config.py; } >> "$out"; id_t=$(sha "$out")
+  { echo "[B] Stage B"; echo "PACKAGE_REVISION=$PACKAGE_REVISION"; echo "FIT_CONFIGURATION=$FIT_CONFIGURATION"; echo "BOOTGEN=$BOOTGEN"
+    if given P4FAB_SOURCE_COMMIT; then echo "P4FAB_SOURCE_COMMIT=${SOURCE_COMMIT:-}"; fi
+    if given P4FAB_VERILOG_ETHERNET_COMMIT; then echo "P4FAB_VERILOG_ETHERNET_COMMIT=${VERILOG_ETHERNET_COMMIT:-}"; fi
+    [[ -z ${P4FAB_SOURCE_DATE_EPOCH:-} ]] || echo "P4FAB_SOURCE_DATE_EPOCH=$P4FAB_SOURCE_DATE_EPOCH"
     files runtime target/p4fab-load scripts/package_five_port_runtime.sh scripts/package_runtime.sh; } >> "$out"; id_b=$(sha "$out")
   { echo "[F] finished set"; echo "$(sha "$SERVER_CONFIG")  SERVER_CONFIG"; } >> "$out"; id_f=$(sha "$out")
 }
@@ -104,17 +114,26 @@ if [[ $mode == install ]]; then
   stage=settings; missing=()
   for v in TARGET_HOST TARGET_USER MGMT_IFACE P4RUNTIME_PYTHON; do [[ -n ${!v:-} ]] || missing+=("$v"); done
   ((${#missing[@]} == 0)) || die "Set in config/local.mk (see config/local.mk.example): ${missing[*]}.  Nothing was sent."
-  # The loader finds out only after it has stopped the Server and PREPAREd the GEMs that the KR260 already holds
-  # other files under this package ID (the ID does not cover P4 comments, helpers or tools).  Ask first; this only reads.
+  # Ask the KR260 first whether it already holds this package ID, and in which state.  The loader finds out only after
+  # the Server stop and PREPARE.  The ID does not cover P4 comments, helpers or tools, so other files can have the same one.
+  # The Server and its YAML are not asked for here: the loader compares them before it stops the Server.
   source "$root/scripts/install_runtime_host_common.sh"; runtime_mgmt_iface_validate "$MGMT_IFACE" || exit 2
   [[ $TARGET_HOST =~ ^[A-Za-z0-9._:-]+$ && $TARGET_USER =~ ^[a-z_][a-z0-9_-]*$ ]] || die "unsafe TARGET_HOST or TARGET_USER"
   id=$(field "$set_dir/set.env" package_id); [[ $id =~ ^[0-9a-f]{64}-r[0-9]+$ ]] || die "invalid package ID: $id"
   stage=same-id-check
-  ssh -- "$TARGET_USER@$TARGET_HOST" "f=p4fab-runtime/releases/$id/SHA256SUMS; [ ! -e \$f ] || cat \$f" > "$tmp/installed" 9>&- || die "Cannot read the KR260 over SSH.  Nothing was changed."
-  if [[ -s $tmp/installed ]] && ! cmp -s "$tmp/installed" "$set_dir/package/SHA256SUMS"; then
-    die "The KR260 already has other files under the package ID $id.  Nothing was changed.
-Use the next revision: set P4FAB_PACKAGE_REVISION ?= $((${id##*-r}+1)) in config/local.mk, then make runtime-build (only the packaging runs again) and make runtime-install."
-  fi
+  answer=$(ssh -- "$TARGET_USER@$TARGET_HOST" "bash -s -- $id $(sha "$set_dir/package/SHA256SUMS")" < "$root/scripts/install_release_preflight.sh" 9>&-) ||
+    die "The KR260 could not be asked over SSH.  Nothing was sent or changed."
+  answer=$(grep '^P4FAB_RELEASE_CHECK ' <<<"$answer") || answer=
+  case $answer in
+    "P4FAB_RELEASE_CHECK absent"|"P4FAB_RELEASE_CHECK same") echo "$answer";;
+    "P4FAB_RELEASE_CHECK different") die "The KR260 already has other files under the package ID $id.  Nothing was sent or changed.
+Set this in config/local.mk (replace the line if there is one):
+    P4FAB_PACKAGE_REVISION ?= $((${id##*-r}+1))
+Then run:  make runtime-build && make runtime-install     (only the packaging runs again)";;
+    "P4FAB_RELEASE_CHECK "*) die "~/p4fab-runtime/releases/$id on the KR260 cannot be used: ${answer#* }.  Nothing was sent or changed.
+See RUNTIME_BUILD_PROCEDURE.md (check before the transfer).";;
+    *) die "The KR260 gave no clear answer about the package ID $id.  Nothing was sent or changed.";;
+  esac
   echo "P4FAB_RUNTIME_INSTALL set=$set_dir package=$(field "$set_dir/set.env" package_id) target=$TARGET_USER@$TARGET_HOST"
   stage=install
   export TARGET_HOST TARGET_USER MGMT_IFACE P4RUNTIME_PYTHON; export TARGET_STAGE_DIR=${TARGET_STAGE_DIR:-/tmp/p4fab-runtime}
@@ -128,7 +147,8 @@ fi
 
 # ---- build -----------------------------------------------------------------
 finish() {
-  local o id; id=$(field "$set_dir/set.env" package_id)
+  local o id c; id=$(field "$set_dir/set.env" package_id); c=$(field "$set_dir/set.env" source_commit)
+  [[ $c == "${SOURCE_COMMIT:-}" ]] || echo "NOTE: built at commit $c, which the package records.  All build inputs are the same at ${SOURCE_COMMIT:-the current commit}."
   for o in "$RUNTIME_ROOT"/complete-*/; do   # the KR260 keeps one package and one Server YAML per package ID
     [[ $o != *.old-* && $(field "$o/set.env" package_id) == "$id" ]] || continue
     cmp -s "$o/package/SHA256SUMS" "$set_dir/package/SHA256SUMS" && cmp -s "$o/server.yaml" "$set_dir/server.yaml" || {
