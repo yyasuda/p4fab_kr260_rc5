@@ -59,12 +59,33 @@ softwareが順番に一貫して読むためのものであり、CDCのためで
 | `00` | no-op |
 | `01` | SNAPSHOT: `shadow <= live` |
 | `10` | live statistics CLEAR |
-| `11` | clock NでSNAPSHOT、clock N+1でlive CLEAR |
+| `11` | SNAPSHOTと、新しい区間の開始を、同じclock edgeで行う（atomic snapshot-and-clear。RC5.6以降） |
 
 software CLEARはlive counterとframe-local stateだけをclearし、shadowを変更しない。shadowは最後の
 SNAPSHOTを次のSNAPSHOTまたはpacket/module resetまで保持する。packet/module resetはliveとshadowを
-0にし、AXI protocol resetはAXI stateだけを初期化する。`11`の2 edge間に発生したeventの厳密な
-区間atomicityは保証しない。BUSY、DONE、SNAPSHOT_VALID、automatic/periodic snapshotは存在しない。
+0にし、AXI protocol resetはAXI stateだけを初期化する。BUSY、DONE、SNAPSHOT_VALID、
+automatic/periodic snapshotは存在しない。
+
+### CONTROL `11`の区間の境界
+
+境界は1つのclock edgeである。22個すべてのcounterが、同じedgeで切り替わる。
+
+- shadowは、edgeの直前までのliveを取り込む。これが終わった区間の値である。
+- 同じedgeで起きたeventは、新しい区間に入る。edgeの後のliveは、0ではなくそのedgeの加算値になる（eventがなければ0）。
+- どのeventも、前後どちらかの区間に1回だけ入る。CONTROL `11`を繰り返せば、**各区間の値の合計と、最後に残ったlive（通常の
+  `show`で読む）の和が、全eventの数に一致する**。
+- egressの途中のframeは、TLASTまたはcommitが起きた区間に、frame全体のbyte数で1回入る。
+
+区間の和が保証するのは、counterごとのeventの数である。次のことは保証しない。
+
+- 1つのframeのingressとegressは、別のeventである。処理中に境界が来ると、隣り合う区間に分かれる。
+- 単独のCLEAR（`10`）は、CLEARのedgeで起きたeventと、egressの途中のbyte数を捨てる。区間をつなぐ用途には使わない。
+- 複数のprocessが同時にSNAPSHOTすると、読出し中のshadowが上書きされる。FPGAの再load、packet/module reset、64-bitの桁あふれをまたぐ区間も対象外である。
+- `p4fab-stats -c show`が表示の途中で失敗した場合、その区間の値はliveには残っていない。次のSNAPSHOTより前なら、`-n show`で読み直せる。
+
+**RC5.5以前のFPGAでは、この保証は成り立たない。** clock NでSNAPSHOT、clock N+1でlive CLEARを行っていたため、この2 edgeで起きた
+eventはどの区間にも入らなかった。registerの配置とABI version（`five-port-v2`）は同じなので、`p4fab-stats`では見分けられない。
+使っているpackageの`runtime-manifest`の`source_commit`で、FPGAを作ったsourceを確認する。
 
 ## Physical addressとregister map
 
@@ -130,7 +151,7 @@ packet resetだけでoutstanding AXI `BVALID/RVALID`を破壊しないことは0
 ```text
 p4fab-stats clear     live CLEAR、表示なし
 p4fab-stats show      SNAPSHOT後にshadowを表示
-p4fab-stats -c show   SNAPSHOT、次clock live CLEAR、保存shadowを表示
+p4fab-stats -c show   SNAPSHOTと同時に新しい区間を開始し、終わった区間のshadowを表示
 p4fab-stats -n show   CONTROL writeなしでlast shadowを表示
 p4fab-stats --abi     MMIOなしでmachine-readable ABI/source identityを表示
 ```
@@ -192,5 +213,9 @@ AArch64 toolには同じsource identityを埋め込む。
 `five-port-v1`（RC5.2まで。21 counter）との違いは、`0x008`／`0x00c`の`recirc_drop_packets`だけである。既存counterのoffset、
 意味、SNAPSHOT、CLEARは変わらない。v1のbitstreamでは`0x008`／`0x00c`は常に0と読めるので、**v2の`p4fab-stats`をv1のbitstreamに
 使うと「dropなし」と区別できない**。packageに入っている`p4fab-stats`を使うこと。
+
+RC5.6で、CONTROL `11`の区間の境界をatomicにした（上記）。register配置、counterの数と意味、CLIの出力は変わらないので、versionは
+`five-port-v2`のままである。packagerは`reports/statistics_rtl_identity.txt`により、RC5.5以前のbitstreamをRC5.6のsourceで
+packageにすることを拒否する。
 
 `SHA256SUMS`が一致するだけ、またはmanifestに`endpoint_count=5`があるだけではPASSとしない。

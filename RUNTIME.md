@@ -66,14 +66,14 @@ sudo "$HOME/p4fab-runtime/current/p4fab-stats" show
 # live counterをclear（shadowの表示値は変更しない）
 sudo "$HOME/p4fab-runtime/current/p4fab-stats" clear
 
-# SNAPSHOTして表示し、次clockからlive counterをclear
+# 前回の-c showからの区間の値を表示し、同時に次の区間を始める
 sudo "$HOME/p4fab-runtime/current/p4fab-stats" -c show
 
 # CONTROL writeを行わず、最後のshadowを表示
 sudo "$HOME/p4fab-runtime/current/p4fab-stats" -n show
 ```
 
-正確な区間測定では、trafficを停止してpipeline drainを待ち、`clear`後にtrafficを開始する。終了時にもdrainを待って`show`または`-c show`を実行する。`-c -n show`はusage errorであり、独立した`snapshot` commandはない。
+正確な区間測定では、trafficを停止してpipeline drainを待ち、`clear`後にtrafficを開始する。終了時にもdrainを待って`show`または`-c show`を実行する。trafficを止めずに計測するときは、`-c show`を繰り返す。区間の切替えでeventを取りこぼしたり、二重に数えたりしない（RC5.6以降のFPGA。条件は[Statistics ABI](docs/statistics-abi.md#control-11の区間の境界)）。`-c -n show`はusage errorであり、独立した`snapshot` commandはない。
 
 register配置、SNAPSHOT/CLEAR semantics、counter read contractは[Statistics ABI](docs/statistics-abi.md#runtime-cli)、runtimeでの測定例は[Runtime validation](docs/runtime-validation.md#statistics-utility)を参照する。
 

@@ -71,12 +71,20 @@ sudo "$HOME/p4fab-runtime/current/p4fab-stats" -n show
 ```
 
 `clear`はliveだけをclearする。通常`show`はSNAPSHOTして固定shadowを表示し、`-c show`は
-現在区間をSNAPSHOTして次clockでliveをclearする。`-n show`はCONTROLへwriteせず最後のshadowを
+現在区間をSNAPSHOTし、同じclock edgeで次の区間を始める（RC5.6以降）。`-n show`はCONTROLへwriteせず最後のshadowを
 読む。software CLEARではshadowは変化しない。`-c -n show`はusage errorである。
 
 全64-bit counterは固定shadowのLOW/HIGHから再構成するためhigh-low-high retryは不要である。
 正確な測定開始では`traffic stop -> pipeline drain -> clear -> traffic start`とし、traffic burst後に
 drainを待って`show`または`-c show`する。
+
+trafficを流したまま区間ごとに計測するときは、`-c show`を繰り返す。各区間の値と最後の`show`の値を足すと、全eventの数になる。
+
+```bash
+while sleep 10; do date; sudo "$HOME/p4fab-runtime/current/p4fab-stats" -c show; done
+```
+
+同時に別のprocessから`show`や`clear`を実行しないこと。RC5.5以前のFPGAでは、区間の切替えで取りこぼすことがある。
 
 `scripts/verify_runtime_statistics.sh RUNTIME_DIRECTORY`はpackageの`SHA256SUMS`、
 tool/metadata identity、5ポートmapping、22-counter ABI、runtime manifestをまとめて検証する。
