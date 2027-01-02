@@ -204,6 +204,9 @@ run stage-a "$id_a" "$a" RUNTIME_BUILD_INPUTS_PASS "$BUILD_MAKE" -C "$root" --no
   BUILD_DIR="$a" FIVE_PORT_BUILD_DIR="$five" FIVE_PORT_GENERATION="$GENERATION" VIVADO_SETTINGS="$VIVADO_SETTINGS" CROSS_COMPILE="$CROSS_COMPILE" BOOTGEN="$BOOTGEN" JOBS="${JOBS:-8}" \
   check-tools runtime-build-inputs
 
+# The next stages sort file lists and record their SHA-256.  In the locale of the user the same files could give another
+# list: a reused Server would not fit any more, or the same package would look different to the KR260.
+export LC_ALL=C
 outputs=(vnp4rs BUILD-IDENTITY.txt driver-input.sha256)
 run server "$id_s" "$server" P4FAB_SERVER_BUILD_PASS "$root/p4runtime/scripts/build_server.sh" "${server_args[@]}"
 rm -rf -- "$server/cargo-target"                             # about 1.3 GB of compiler files; not used again

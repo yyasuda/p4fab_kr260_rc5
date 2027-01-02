@@ -40,7 +40,7 @@ build-make)
     "$b/software/driver/lib/libvitisnetp4drv."{a,so} "$b/software/driver/include/vitis_net_p4_core_defs.h" "$b/five-port/artifacts/p4fab_five_port."{bit,xsa} "$b/five-port/reports/statistics_rtl_identity.txt"; do echo "$(basename "$f") $p4 $(cat "$T/salt" 2>/dev/null)" > "$f"; done
   step stage-a; echo RUNTIME_BUILD_INPUTS_PASS;;
 build_server.sh)
-  o=$(opt --output "$@"); d=$(opt --driver-root "$@"); mkdir "$o" "$o/cargo-target"; echo "server $p4" > "$o/vnp4rs"; echo "$RUSTUP_TOOLCHAIN $*" >> "$T/args"
+  o=$(opt --output "$@"); d=$(opt --driver-root "$@"); mkdir "$o" "$o/cargo-target"; echo "server $p4" > "$o/vnp4rs"; echo "$RUSTUP_TOOLCHAIN $* LC_ALL=$LC_ALL" >> "$T/args"
   (cd "$d" && find lib include -type f -print0 | sort -z | xargs -0 sha256sum) > "$o/driver-input.sha256"; touch "$o/"{toolchain.txt,link-evidence.txt,SHA256SUMS}
   printf 'DRIVER_LIB_A_SHA256=%s\nDRIVER_DEFS_H_SHA256=%s\nDRIVER_FILE_LIST_SHA256=%s\nSERVER_BINARY_SHA256=%s\n' "$(sha "$d/lib/libvitisnetp4drv.a")" "$(sha "$d/include/vitis_net_p4_core_defs.h")" "$(sha "$o/driver-input.sha256")" "$(sha "$o/vnp4rs")" > "$o/BUILD-IDENTITY.txt"
   step server; echo P4FAB_SERVER_BUILD_PASS;;
@@ -54,7 +54,7 @@ package_five_port_runtime.sh)
   cp "$P4FAB_TARGET_CONFIG" "$o/target-config.json"; cp "$2/artifacts/p4fab_five_port.bit" "$o/p4fab_kr260.bit.bin"
   printf 'package_revision=%s\npackage_id=%s-r%s\nsource_commit=%s\nverilog_ethernet_commit=%s\np4_source_sha256=%s\ndriver_library_sha256=%s\ntarget_config_sha256=%s\nmain_json_sha256=%s\nbitstream_sha256=%s\np4info_sha256=%s\n' "$P4FAB_PACKAGE_REVISION" "$(sha "$o/target-config.json")" "$P4FAB_PACKAGE_REVISION" "$P4FAB_SOURCE_COMMIT" "$P4FAB_VERILOG_ETHERNET_COMMIT" "$p4" \
     "$(sha "$o/libvitisnetp4drv.a")" "$(sha "$o/target-config.json")" "$(sha "$o/main.json")" "$(sha "$o/p4fab_kr260.bit.bin")" "$(sha "$o/p4fab.p4info.json")" > "$o/runtime-manifest"
-  (cd "$o"; find . -type f ! -name SHA256SUMS ! -name .complete -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS); touch "$o/.complete"; echo "$BOOTGEN" >> "$T/args"; step stage-b; echo FIVE_PORT_RUNTIME_PACKAGE_PASS;;
+  (cd "$o"; find . -type f ! -name SHA256SUMS ! -name .complete -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS); touch "$o/.complete"; step stage-b; echo FIVE_PORT_RUNTIME_PACKAGE_PASS;;
 verify_p4_provenance.sh) ;;
 install_p4runtime.sh) echo "$TARGET_USER@$TARGET_HOST $MGMT_IFACE $P4RUNTIME_PYTHON $TARGET_STAGE_DIR $*" >> "$T/args"; step install;;
 ssh) echo "$*" >> "$T/ssh"; [[ ! -e $T/ssh-fails ]] || exit 255; cat "$T/noise" 2>/dev/null || true
@@ -464,7 +464,7 @@ class Workflow(unittest.TestCase):
         text = (self.t / "args").read_text()
         self.assertIn("MAKEFLAGS= ", text)
         self.assertIn(" JOBS=5 check-tools runtime-build-inputs", text)
-        self.assertRegex(text, r"1\.90\.0 --driver-root .* --upstream /u\n")
+        self.assertRegex(text, r"1\.90\.0 --driver-root .* --upstream /u LC_ALL=C\n")
 
 
 class StageB(unittest.TestCase):
