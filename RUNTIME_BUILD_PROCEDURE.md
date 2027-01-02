@@ -44,6 +44,19 @@ make runtime-install                           # P4FAB_RUNTIME_INSTALL_PASS
 
 `make runtime-build`は、Stage A、Server build、TargetConfig生成、Stage Bを、この順に実行する。各段は下記の節と同じscriptで行う。最後に、P4、driver、P4Info、`main.json`、bitstream、TargetConfig、Server、packageが同じbuildのものであることをSHA-256で照合し、すべて合ったときだけ`P4FAB_RUNTIME_BUILD_PASS`を表示する。KR260へは接続しない。途中で失敗すれば`P4FAB_RUNTIME_BUILD_FAIL stage=<段> log=<log>`を表示し、後の段へは進まない。
 
+P4に誤りがあれば、P4 compilerの診断がそのまま端末に出る。Vivadoの長い表示に埋もれないように、最後の行の直前にもう一度表示する。直して`make runtime-build`を再実行する。
+
+```text
+---- P4 compiler (repeated from above) ----
+ERROR: [xilinx.com:ip:vitis_net_p4:2.5-0] vitis_net_p4_core: P4 COMPILER ERROR: 
+<repository>/p4/main.p4(56):syntax error, unexpected }, expecting ;
+        }
+        ^
+[--Werror=overlimit] error: 1 errors encountered, aborting compilation
+
+P4FAB_RUNTIME_BUILD_FAIL stage=stage-a rc=2 log=<log>
+```
+
 `make runtime-install`は、完成品を`scripts/install_p4runtime.sh`（`RUNTIME.md`「標準install」）へ渡す。buildはしない。今のP4、source、設定に対応する完成品がない場合と、完成品が壊れている場合は、KR260へ何も送らずに止まる。失敗しても、自動ではやり直さない。**実行のたびにFPGAをloadし直す。** 同じ完成品は、再buildせずに何度でもinstallできる（評価licenseの48時間制限で止まった後や、再起動の後など）。
 
 ### 設定

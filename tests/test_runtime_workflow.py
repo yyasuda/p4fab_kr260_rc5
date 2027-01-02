@@ -27,6 +27,7 @@ T=@T@; name=$(basename "$0"); p4=$(sha256sum "$T/src/p4/main.p4" | cut -c1-64); 
 step() {  # log the call; then fail, stay silent or hang when the test asks for it
   echo "$1" >> "$T/calls"; [[ $(cat "$T/hang" 2>/dev/null) != "$1" ]] || { touch "$T/hanging"; sleep 60; }
   [[ $(cat "$T/edit" 2>/dev/null) != "$1" ]] || echo "// edited" >> "$T/src/p4/main.p4"
+  [[ ! -e $T/p4error || $1 != stage-a ]] || { cat "$T/p4error"; exit 7; }
   [[ $(cat "$T/fail" 2>/dev/null) != "$1" ]] || { echo "$1 broke" >&2; exit 7; }
   [[ $(cat "$T/silent" 2>/dev/null) != "$1" ]] || exit 0; }
 opt() { local n=$1; shift; while (($#)); do [[ $1 != "$n" ]] || { echo "$2"; return; }; shift; done; }
@@ -204,6 +205,22 @@ class Workflow(unittest.TestCase):
                     self.refused()
                     self.ask(how, "")
                     self.assertEqual(self.build()[1], STAGES[i:])   # verified stages are kept
+
+    def test_p4_compiler_messages(self):
+        """After a good build: shown in place, and again next to the last line; the old build does not count."""
+        good = self.p4.read_text()
+        self.build()
+        self.p4.write_text(good + "bad\n")
+        text = "main.p4(56):syntax error, unexpected }, expecting ;\n        }\n        ^\n"
+        (self.t / "p4error").write_text("ERROR: [x] P4 COMPILER ERROR: \n" + text + "\nERROR: [Common 17-39] failed\n" + "trace\n" * 20)
+        out, calls = self.build(ok=False)
+        self.assertEqual((calls, out.count(text)), (STAGES[:1], 2), out)
+        self.assertRegex(out.split(text)[2], r"\A\nP4FAB_RUNTIME_BUILD_FAIL stage=stage-a rc=7 ")
+        self.refused()
+        (self.t / "p4error").unlink()
+        self.assertEqual(self.build()[1], STAGES)
+        self.p4.write_text(good)
+        self.assertEqual(self.build()[1], [])
 
     def test_interrupted(self):
         self.build()

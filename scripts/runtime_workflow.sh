@@ -20,7 +20,13 @@ TAG=P4FAB_RUNTIME_${mode^^}
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 stage=settings
 die() { echo "$*" >&2; exit 2; }
-report() { local rc=$?; ((rc)) || return 0; echo "${TAG}_FAIL stage=$stage rc=$rc${log:+ log=$log}" >&2; }
+report() {
+  local rc=$? p4; ((rc)) || return 0
+  # Vivado prints a long Tcl trace after the messages of the P4 compiler, so show them again, unchanged, at the end.
+  if [[ -n ${log:-} && -f $log ]]; then p4=$(tr -d '\r' < "$log" | awk '/P4 COMPILER ERROR/{p=1} /^$/{p=0} p') || p4=
+    [[ -z $p4 ]] || printf '\n---- P4 compiler (repeated from above) ----\n%s\n\n' "$p4" >&2; fi
+  echo "${TAG}_FAIL stage=$stage rc=$rc${log:+ log=$log}" >&2
+}
 trap report EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 # A parent make would pass its own options and jobserver to the builds; hidden Tcl overrides are not part of the input.
 unset MAKEFLAGS MFLAGS MAKELEVEL GNUMAKEFLAGS ${!P4FAB_J10B_@} ${!STAGE1G4_@}
