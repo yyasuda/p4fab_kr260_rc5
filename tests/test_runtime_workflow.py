@@ -127,6 +127,7 @@ class Workflow(unittest.TestCase):
     def refused(self, *a, **k):
         out, calls = self.install(*a, ok=False, **k)
         self.assertEqual(calls, [], out)
+        self.assertRegex(out, r"Run: make runtime-build|Set in config/local.mk")
         return out
 
     def test_build_reuse_install(self):

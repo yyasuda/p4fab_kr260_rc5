@@ -97,7 +97,7 @@ if [[ $mode == install ]]; then
   if [[ ! -d $set_dir ]]; then
     echo "No finished build for the current P4, sources and settings.  Nothing was sent." >&2
     last=$(ls -1dt "$RUNTIME_ROOT"/complete-*/inputs.txt 2>/dev/null | grep -v '\.old-' | head -1) || true
-    [[ -z $last ]] || { echo "Changed since the last finished build:" >&2; diff "$last" "$tmp/inputs.txt" | sed -nE 's/^[<>] ([0-9a-f]{64}  )?/  /p' | sort -u | head -20 >&2; }
+    [[ -z $last ]] || { echo "Changed since the last finished build:" >&2; { diff "$last" "$tmp/inputs.txt" || true; } | sed -nE 's/^[<>] ([0-9a-f]{64}  )?/  /p' | sort -u | head -20 >&2; }
     die "Run: make runtime-build"
   fi
   verify_set "$set_dir" || die "The finished build is damaged.  Nothing was sent.  Run: make runtime-build"
