@@ -2,6 +2,7 @@
 # Is the place of this package ID on the KR260 free, or does it hold exactly the same intact package?
 # make runtime-install sends this file to "bash -s" over SSH before anything else.  It only reads.
 # target/p4fab-load asks the same about an existing release, but only after the Server stop and PREPARE.
+# The rules for ~/p4fab-runtime itself are those of target/install_runtime_remote.sh, which applies them after the transfer.
 #
 #   usage: install_release_preflight.sh PACKAGE-ID SHA256-OF-SHA256SUMS      (as the target user)
 #
@@ -11,8 +12,21 @@
 set -uo pipefail; export LC_ALL=C
 answer() { echo "P4FAB_RELEASE_CHECK $*"; exit 0; }
 
+runtime_root() {   # an existing one; the loader refuses it for the same reasons, whatever it contains
+  local root=$1 me mode x; me=$(id -un)
+  [[ -O $root ]] || answer "unusable $root is not owned by $me"
+  [[ -r $root && -w $root && -x $root ]] || answer "unusable $root is not readable, writable and searchable by $me"
+  mode=$(stat -c %a -- "$root") && [[ $mode =~ ^[0-7]+$ ]] || answer "unusable the mode of $root cannot be read"
+  (( (8#$mode & 2) == 0 )) || answer "unusable $root is writable by everyone"
+  for x in releases servers server-configs server-logs; do
+    [[ ! -e $root/$x && ! -L $root/$x ]] || [[ -d $root/$x && ! -L $root/$x ]] || answer "unusable $root/$x is not a real directory"
+  done
+  [[ ! -e $root/current || -L $root/current ]] || answer "unusable $root/current is not a symbolic link"
+}
+
 main() {   # a function, so that a partly received script does nothing
   local id=$1 want=$2 dir=$HOME name names sums
+  [[ -O $dir ]] || answer "unusable $dir is not owned by $(id -un)"
   # The same path as in p4fab-load: $HOME/p4fab-runtime/releases/<package ID>.
   for name in p4fab-runtime releases "$id"; do
     # Look into the parent: "test -e" is also false when a directory may not be read.
@@ -23,6 +37,7 @@ main() {   # a function, so that a partly received script does nothing
     fi
     dir=$dir/$name
     [[ -d $dir && ! -L $dir ]] || answer "unusable $dir is not a real directory"
+    [[ $name != p4fab-runtime ]] || runtime_root "$dir"
   done
   [[ -r $dir && -x $dir ]] || answer "unusable $dir cannot be read"
   sums=$dir/SHA256SUMS

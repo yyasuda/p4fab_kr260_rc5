@@ -52,13 +52,16 @@ generate_target_config.sh)
 package_five_port_runtime.sh)
   s=$2/../software; p=$2/../p4; o=$3; mkdir -p "$o"; cp "$s/driver/lib/libvitisnetp4drv.a" "$s/driver/include/vitis_net_p4_core_defs.h" "$p/p4info/p4fab.p4info.json" "$p/vivado_project/ip/vitis_net_p4_core/main.json" "$T/src/p4/main.p4" "$1/runtime/five_port/common_07d5k.sh" "$o/"; echo reset > "$o/table_reset"
   cp "$P4FAB_TARGET_CONFIG" "$o/target-config.json"; cp "$2/artifacts/p4fab_five_port.bit" "$o/p4fab_kr260.bit.bin"
-  printf 'package_revision=%s\npackage_id=%s-r%s\nsource_commit=%s\nverilog_ethernet_commit=%s\np4_source_sha256=%s\ndriver_library_sha256=%s\ntarget_config_sha256=%s\nmain_json_sha256=%s\nbitstream_sha256=%s\np4info_sha256=%s\n' "$P4FAB_PACKAGE_REVISION" "$(sha "$o/target-config.json")" "$P4FAB_PACKAGE_REVISION" "$P4FAB_SOURCE_COMMIT" "$P4FAB_VERILOG_ETHERNET_COMMIT" "$p4" \
-    "$(sha "$o/libvitisnetp4drv.a")" "$(sha "$o/target-config.json")" "$(sha "$o/main.json")" "$(sha "$o/p4fab_kr260.bit.bin")" "$(sha "$o/p4fab.p4info.json")" > "$o/runtime-manifest"
+  printf 'package_revision=%s\npackage_id=%s-r%s\nsource_commit=%s\nverilog_ethernet_commit=%s\np4_source_sha256=%s\ndriver_library_sha256=%s\ntarget_config_sha256=%s\nmain_json_sha256=%s\nbitstream_sha256=%s\np4info_sha256=%s\nsource_date_epoch=%s\n' "$P4FAB_PACKAGE_REVISION" "$(sha "$o/target-config.json")" "$P4FAB_PACKAGE_REVISION" "$P4FAB_SOURCE_COMMIT" "$P4FAB_VERILOG_ETHERNET_COMMIT" "$p4" \
+    "$(sha "$o/libvitisnetp4drv.a")" "$(sha "$o/target-config.json")" "$(sha "$o/main.json")" "$(sha "$o/p4fab_kr260.bit.bin")" "$(sha "$o/p4fab.p4info.json")" "${P4FAB_SOURCE_DATE_EPOCH:-of-the-commit}" > "$o/runtime-manifest"
   (cd "$o"; find . -type f ! -name SHA256SUMS ! -name .complete -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS); touch "$o/.complete"; step stage-b; echo FIVE_PORT_RUNTIME_PACKAGE_PASS;;
 verify_p4_provenance.sh) ;;
 install_p4runtime.sh) echo "$TARGET_USER@$TARGET_HOST $MGMT_IFACE $P4RUNTIME_PYTHON $TARGET_STAGE_DIR $*" >> "$T/args"; step install;;
 ssh) echo "$*" >> "$T/ssh"; [[ ! -e $T/ssh-fails ]] || exit 255; cat "$T/noise" 2>/dev/null || true
-  [[ ! -e $T/ssh-silent ]] || exit 0; HOME=$T/kr260 exec bash -c "${*: -1}";;   # what sshd does, in a directory that stands for the KR260
+  [[ ! -e $T/ssh-silent ]] || exit 0; export HOME=$T/kr260; as=(); [[ ! -e $T/home ]] || HOME=$(cat "$T/home")
+  # ~/p4fab-runtime of another user: a directory of root is mounted over it, only for this process (as in test_five_port_install.sh)
+  [[ ! -e $T/foreign ]] || as=(unshare --user --map-root-user --mount bash -c 'mount --bind /usr/share "$HOME/p4fab-runtime"; u=$1 g=$2; shift 2; exec unshare --user --map-user="$u" --map-group="$g" "$@"' _ "$(id -u)" "$(id -g)")
+  exec "${as[@]}" bash -c "${*: -1}";;   # what sshd does, in a directory that stands for the KR260
 rustc) echo "rustc 1.90.0 (test)";;
 cargo) echo "cargo 1.90.0 (test)";;
 *) echo "forbidden: $name" >> "$T/calls"; exit 99;;
@@ -220,6 +223,33 @@ class Workflow(unittest.TestCase):
                 package = (self.t / "args").read_text().split("--package ")[-1].split()[0]
                 if "COMMIT" in name:
                     self.assertIn(value, (Path(package) / "runtime-manifest").read_text())
+
+    def test_source_date(self):
+        """P4FAB_SOURCE_DATE_EPOCH reaches the package from everywhere; the command line wins, then the environment, then local.mk."""
+        name = "P4FAB_SOURCE_DATE_EPOCH"
+        local = self.src / "config/local.mk"
+        def dates(): return sorted(re.search("^source_date_epoch=(.*)", (s / "package/runtime-manifest").read_text(), re.M)[1] for s in self.sets())
+        self.build()
+        self.assertEqual(dates(), ["of-the-commit"])
+        known = ["of-the-commit"]
+        for text, env, args, want in ((f"{name} ?= 11\n", {}, [], "11"), (f"{name} ?= 11\n", {name: "22"}, [], "22"), (f"{name} ?= 11\n", {name: "22"}, [f"{name}=33"], "33"),
+                                      (f"{name} ?= 44\n", {}, [], "44"), ("", {name: "55"}, [], "55"), ("", {}, [f"{name}=66"], "66"), (f"{name} = 77\n", {name: "22"}, [], "77")):
+            with self.subTest(want):
+                local.write_text(LOCAL + text)
+                self.assertIn(name, self.refused(*args, **env))   # not the finished set of another date
+                self.assertEqual(self.build(*args, **env)[1], STAGES[3:])
+                known.append(want)
+                self.assertEqual(dates(), sorted(known))
+                self.assertEqual((self.build(*args, **env)[1], self.install(*args, **env)[1]), ([], ["install"]))
+                package = (self.t / "args").read_text().split("--package ")[-1].split()[0]
+                self.assertIn(f"source_date_epoch={want}\n", (Path(package) / "runtime-manifest").read_text())
+        local.write_text(LOCAL + f"{name} ?=\n")           # empty is the same as not given
+        self.assertEqual((self.build()[1], self.build(**{name: ""})[1]), ([], []))
+        self.assertIn("source_date_epoch=of-the-commit\n", (Path((self.install(), (self.t / "args").read_text().split("--package ")[-1].split()[0])[1]) / "runtime-manifest").read_text())
+        for wrong in ("2027-01-02", "5 # note", "-1"):      # found at once, not after Stage A
+            for target in (self.build, self.install):
+                out, calls = target(**{name: wrong}, ok=False)
+                self.assertEqual((calls, "digits only" in out), ([], True), out)
 
     def test_commit_of_documents(self):
         """The package names the commit that was built.  A later commit without an input keeps it, unless a commit is given."""
@@ -412,7 +442,16 @@ class Workflow(unittest.TestCase):
 
         good = [("nothing there", fresh, "absent"), ("no releases", lambda: (fresh(), runtime.mkdir()), "absent"),
                 ("other releases only", lambda: (installed(), release.rename(release.with_name("0" * 64 + "-r10"))), "absent"), ("same", lambda: None, "same")]
-        bad = [("other files", other, "P4FAB_PACKAGE_REVISION ?= 11"), ("no manifest", lambda: (release / "SHA256SUMS").unlink(), "SHA256SUMS is missing"),
+        good += [(f"root {m:o}", mode(runtime, m), "same") for m in (0o755, 0o700, 0o775, 0o750)]
+        good += [("root 755, other id", lambda: (release.rename(release.with_name("0" * 64 + "-r10")), (runtime / "servers").mkdir(), (runtime / "current").symlink_to("releases/" + "0" * 64 + "-r10")), "absent")]
+        def foreign(): (self.t / "foreign").touch()         # on the release of somebody else nothing is looked at
+        def no_release(m): return lambda: (shutil.rmtree(release.parent), runtime.chmod(m))
+        bad = [("root 777", mode(runtime, 0o777), "writable by everyone"), ("root 757", mode(runtime, 0o757), "writable by everyone"), ("root 1777", mode(runtime, 0o1777), "writable by everyone"),
+               ("empty root 777", no_release(0o777), "writable by everyone"), ("root of another user", foreign, "p4fab-runtime is not owned by"),
+               ("home of another user", lambda: (self.t / "home").write_text("/usr"), "/usr is not owned by"),
+               ("servers is a link", lambda: (runtime / "servers").symlink_to(home), "servers is not a real directory"), ("server-configs is a file", lambda: (runtime / "server-configs").write_text(""), "server-configs is not a real directory"),
+               ("server-logs is a dangling link", lambda: (runtime / "server-logs").symlink_to("/none"), "server-logs is not a real directory"), ("current is a directory", lambda: (runtime / "current").mkdir(), "current is not a symbolic link")]
+        bad += [("other files", other, "P4FAB_PACKAGE_REVISION ?= 11"), ("no manifest", lambda: (release / "SHA256SUMS").unlink(), "SHA256SUMS is missing"),
                ("empty manifest", lambda: (release / "SHA256SUMS").write_text(""), "SHA256SUMS is empty"), ("no checksum lines", lambda: (release / "SHA256SUMS").write_text("x\n"), "do not match"),
                ("empty directory", lambda: (shutil.rmtree(release), release.mkdir()), "SHA256SUMS is missing"), ("manifest is a link", link(release / "SHA256SUMS"), "SHA256SUMS is missing"),
                ("same manifest, damaged file", damaged, "do not match"), ("same manifest, missing file", file_missing, "do not match"), ("table_reset mode", mode(release / "table_reset", 0o644), "not executable"),
@@ -420,13 +459,16 @@ class Workflow(unittest.TestCase):
                ("releases is a link", link(runtime / "releases"), "not a real directory"), ("root is a link", link(runtime), "not a real directory")]
         if os.geteuid():
             bad += [(f"{n} {m:o}", mode(p, m), "cannot be read") for n, p, m in (("manifest", release / "SHA256SUMS", 0), ("release", release, 0), ("releases", release.parent, 0o600),
-                                                                             ("releases", release.parent, 0o300), ("root", runtime, 0), ("home", home, 0))]
+                                                                             ("releases", release.parent, 0o300), ("home", home, 0))]
+            # The rules of target/install_runtime_remote.sh for the runtime root; the same intact release is below it.
+            bad += [(f"root {m:o}", mode(runtime, m), "not readable, writable and searchable") for m in (0, 0o555, 0o355, 0o655, 0o577)]
             bad += [("file mode", mode(release / "main.json", 0), "do not match"), ("read-only releases", lambda: (shutil.rmtree(release), release.parent.chmod(0o555)), "not writable")]
         for ok, cases in ((True, good), (False, bad)):
             for name, prepare, text in cases:
                 with self.subTest(name):
                     installed(); prepare(); before = state()
                     out, calls = self.install(ok=ok)
+                    for x in ("foreign", "home"): (self.t / x).unlink(missing_ok=True)
                     self.assertEqual(calls, ["install"] if ok else [], out)
                     self.assertIn(text, out)
                     if not ok: self.assertIn("Nothing was sent or changed", out)
@@ -479,8 +521,8 @@ class StageB(unittest.TestCase):
             (t / "a").write_text("a"); (t / "b2").write_text("b")
             self.assertTrue(run("", ""))
             pkg.mkdir(); (pkg / "target-config.json").write_text("a")
-            (pkg / "runtime-manifest").write_text("package_revision=10\n"); (pkg / ".complete").touch()
-            for args, want in ((("", ""), False), ((t / "a", "10"), False), ((t / "b2", ""), True), ((t / "a", ""), True)):
+            (pkg / "runtime-manifest").write_text("package_revision=10\nsource_date_epoch=5\n"); (pkg / ".complete").touch()
+            for args, want in ((("", ""), False), ((t / "a", "10"), False), ((t / "a", "10", "5"), False), (("", "", ""), False), ((t / "b2", ""), True), ((t / "a", ""), True)):
                 time.sleep(0.02)
                 self.assertEqual(run(*args), want, args)     # once out of date, it stays so until Stage B has run
             (pkg / ".complete").touch()
@@ -488,6 +530,9 @@ class StageB(unittest.TestCase):
             time.sleep(0.02)
             self.assertTrue(run("", "11"))
             self.assertTrue(run(t / "gone", ""))
+            (pkg / ".complete").touch()
+            time.sleep(0.02)
+            self.assertTrue(run("", "", "6"))
 
 
 if __name__ == "__main__":

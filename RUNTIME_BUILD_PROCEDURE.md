@@ -83,7 +83,7 @@ Server buildは、固定したupstream sourceと、`Cargo.lock`にあるcrateを
 | Server patch、`build_server.sh`、`RUST_ENV`、`RUSTUP_TOOLCHAIN` | Serverから |
 | TargetConfigの生成・照合script、`QEMU_AARCH64`、`AARCH64_SYSROOT` | TargetConfigから |
 | `runtime/`、package作成script、`P4FAB_PACKAGE_REVISION`、`BOOTGEN`、`FIVE_PORT_FIT_CONFIGURATION` | Stage Bだけ |
-| `P4FAB_SOURCE_COMMIT`、`P4FAB_VERILOG_ETHERNET_COMMIT`、`P4FAB_SOURCE_DATE_EPOCH`を自分で指定 | Stage Bだけ |
+| `P4FAB_SOURCE_COMMIT`、`P4FAB_VERILOG_ETHERNET_COMMIT`、`P4FAB_SOURCE_DATE_EPOCH`を自分で指定（引数、環境変数、`config/local.mk`のどれでも） | Stage Bだけ |
 | `SERVER_CONFIG`の内容 | なし。新しい完成品だけを作る |
 | `SERVER_UPSTREAM`、`SERVER_FETCH`、`JOBS`、KR260の設定 | なし |
 
@@ -93,6 +93,7 @@ Server buildは、固定したupstream sourceと、`Cargo.lock`にあるcrateを
 - makeの引数や環境変数で設定を変えてbuildしたときは、`make runtime-install`にも同じ値を渡す。`config/local.mk`に書けば、両方に効く。
 - `SERVER_UPSTREAM`と`SERVER_FETCH`は、取得の方法だけを変える。Server sourceは固定のcommit ID、crateは`Cargo.lock`のchecksumで確認するので、どこから取得しても内容は同じである。
 - packageの`source_commit`は、buildしたときのcommitである。その後に文書だけをcommitしても、入力が同じなら完成品をそのまま使い、記録も変えない（`NOTE: built at commit …`と表示する）。今のcommitを記録したいときは、`P4FAB_SOURCE_COMMIT`で指定する。Stage Bだけをやり直すが、package IDは同じなので、前のものを入れたKR260ではrevisionも上げる。
+- `P4FAB_SOURCE_DATE_EPOCH`は、packageに記録する日付（`source_date_epoch`、1970年からの秒数）である。指定しなければ、`source_commit`の日付になる。数字以外は、buildの前に拒否する。値を変えてもpackage IDは同じなので、前のものを入れたKR260ではrevisionも上げる。
 - Vivado、Rust、QEMUなどのtool本体の中身と、`RUSTFLAGS`などtoolが直接読む環境変数、licenseの種類は、入力に含めない。同じpathのtoolを入れ替えたときや、評価licenseから正規のlicenseに変えたときは、`RUNTIME_ROOT`を変えてbuildする。
 - 既定の置き場所は`build/`の下なので、`make distclean`で完成品も消える。残しておく場合は、`RUNTIME_ROOT`をrepositoryの外に置くか、`complete-<id>/`をcopyする。
 
@@ -100,11 +101,13 @@ Server buildは、固定したupstream sourceと、`Cargo.lock`にあるcrateを
 
 `make runtime-install`は、KR260の`~/p4fab-runtime/releases/<package ID>`を最初に調べる。まだない場合と、同じpackageが壊れずに入っている場合だけ先へ進む。それ以外は、何も送らず、Serverも止めずに終わる。
 
+`~/p4fab-runtime`がすでにある場合は、その所有者と権限も、loader（`target/install_runtime_remote.sh`）と同じ条件で先に調べる。接続した利用者が所有し、読み・書き・検索ができ、全員には書けないこと（標準は0755）。同じpackageが入っていても、この条件を満たさなければ止まる。権限は自動では変えない。
+
 | 表示 | 意味 | 対処 |
 |---|---|---|
 | `already has other files under the package ID` | 同じIDで中身の違うpackageがある | 下記のとおり、revisionを上げる |
 | `cannot be used: damaged …` | `SHA256SUMS`がない・空、またはfileが壊れている | KR260のstorageを確認する。直すまでinstallしない |
-| `cannot be used: unusable …` | 途中のdirectoryが読めない、書けない、symbolic linkである | 表示されたpathの所有者と権限を直す |
+| `cannot be used: unusable …` | home、`~/p4fab-runtime`、その下の所有者・権限・種類が合わない（読めない、書けない、全員が書ける、symbolic linkなど） | 表示されたpathの所有者、権限、種類を直す |
 | `could not be asked over SSH`、`gave no clear answer` | SSHの失敗など。状態は不明 | SSHで接続できることを確認し、やり直す |
 
 **P4のコメントだけを直したときや、同じP4をbuildし直したときは、package IDが前と同じになることがある。** package IDは5つの入力（下記「Stage B」）だけで決まり、packageのほかのfileは含まないためである。このときは、`config/local.mk`に次の番号を書く（すでに行があれば書き換える）。

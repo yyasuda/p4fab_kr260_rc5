@@ -8,6 +8,8 @@ VIVADO_SETTINGS ?= $(AMD_TOOLS_ROOT)/Vivado/settings64.sh
 # The environment wins over this line, so a value set by your license setup is kept.
 XILINXD_LICENSE_FILE ?= /path/to/site/license
 JOBS ?= 8
+# Date recorded in the package, in seconds since 1970.  Without it: the date of the source commit.  No comment behind the value.
+# P4FAB_SOURCE_DATE_EPOCH ?= 1767225600
 
 # ---- P4Runtime Server and TargetConfig (make runtime-build) ----
 # Rust 1.90.0.  Leave RUST_ENV empty if cargo is on PATH; otherwise a file to source, e.g. $(HOME)/.cargo/env

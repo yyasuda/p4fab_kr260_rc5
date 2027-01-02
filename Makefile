@@ -83,6 +83,8 @@ export STAGE1G4_JOBS := $(JOBS)
 export P4FAB_IMPL_RUN := $(IMPL_RUN)
 export P4FAB_IMPL_STRATEGY := $(IMPL_STRATEGY)
 export XILINXD_LICENSE_FILE
+# Optional, no default: the date that Stage B records.  Exported, so that a value of config/local.mk counts like one of the environment.
+export P4FAB_SOURCE_DATE_EPOCH
 
 # DFX P4 development workflow.  Deployment is dry-run by default and requires
 # an explicit table configuration script; see DFX_DEVELOPMENT.md.
@@ -322,7 +324,8 @@ runtime-build-inputs: check-platform p4 p4-drivers table-tools statistics-tools 
 # An explicitly given TargetConfig or revision that differs from the finished package makes it out of date.
 $(STAGE_B_MARKER): FORCE
 	@$(PROJECT_ROOT)/scripts/stage_b_freshness.sh $(FIVE_PORT_RUNTIME_DIR) $@ "$${P4FAB_TARGET_CONFIG:-}" \
-	  "$(if $(filter environment command,$(origin P4FAB_PACKAGE_REVISION)),$(P4FAB_PACKAGE_REVISION))"
+	  "$(if $(filter environment command,$(origin P4FAB_PACKAGE_REVISION)),$(P4FAB_PACKAGE_REVISION))" \
+	  "$(P4FAB_SOURCE_DATE_EPOCH)"
 
 $(FIVE_PORT_RUNTIME_STAMP): $(STAGE_B_MARKER) $(FIVE_PORT_STAMP) $(P4_PROVENANCE) $(TABLE_INFO) $(TABLE_RESET) $(TABLE_API_TEST) $(STATS_TOOL) $(STATS_ABI) \
 	$(P4_MAIN_JSON) $(P4INFO_JSON) $(DRIVER_LIB) $(DRIVER_DEFS) $(P4_RUNTIME_ENV) \

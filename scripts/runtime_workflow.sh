@@ -33,6 +33,7 @@ unset MAKEFLAGS MFLAGS MAKELEVEL GNUMAKEFLAGS ${!P4FAB_J10B_@} ${!STAGE1G4_@}
 
 : "${RUNTIME_ROOT:?run this through make runtime-$mode}" "${VIVADO_SETTINGS:?}" "${GENERATION:?}" "${FIT_CONFIGURATION:?}" "${PACKAGE_REVISION:?}" "${SERVER_CONFIG:?}"
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-} BUILD_MAKE=${BUILD_MAKE:-make} BOOTGEN=${BOOTGEN:-bootgen}
+[[ ${P4FAB_SOURCE_DATE_EPOCH:-} =~ ^[0-9]*$ ]] || die "P4FAB_SOURCE_DATE_EPOCH must be seconds since 1970, digits only: '$P4FAB_SOURCE_DATE_EPOCH'"
 [[ -f $SERVER_CONFIG ]] || die "SERVER_CONFIG not found: $SERVER_CONFIG"
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
