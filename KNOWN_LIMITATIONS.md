@@ -1,8 +1,8 @@
-# Known limitations（RC5.4、非DFX）
+# Known limitations（RC5.5、非DFX）
 
 ## 検証していない項目
 
-RC5.4の実機試験（2027-01-01）は、P4Runtime Serverの変更と、既存機能の代表条件の試験である。FPGAの設計はRC5.3と同じで、RC5.3の実機試験はRecirculationと既存機能の代表条件の試験だった。Linux platformはRC5.2と同じなので、導入と起動の試験は繰り返していない。次の項目は確認していない。
+RC5.5の実機試験（2027-01-02）は、`make runtime-build`と`make runtime-install`の操作と、導入後の代表機能の試験である。FPGAの設計とP4Runtime ServerはRC5.4と同じなので、既存機能の試験は繰り返していない。RC5.4の実機試験（2027-01-01）は、P4Runtime Serverの変更と、既存機能の代表条件の試験である。FPGAの設計はRC5.3と同じで、RC5.3の実機試験はRecirculationと既存機能の代表条件の試験だった。Linux platformはRC5.2と同じなので、導入と起動の試験は繰り返していない。次の項目は確認していない。
 
 | 項目 | 状態 |
 |---|---|
@@ -13,10 +13,13 @@ RC5.4の実機試験（2027-01-01）は、P4Runtime Serverの変更と、既存�
 | 48時間を超える稼働 | 未確認 |
 | 長時間・高負荷のPAUSEと無損失、最大性能 | 未評価 |
 | PL内部へのbackpressure伝播 | INCONCLUSIVE（直接観測できない） |
+| PAUSE、Register、P4 Counter、Multicast、Recirculation | RC5.5では再試験していない（NOT RUN）。RC5.4の実機結果を継承 |
 | LPM、Ternary、Optional | RC5の実機結果を継承。RC5.4のServerでは、実機で再試験していない（NOT RUN）。Hostで、応答とMMIOアクセスの列がRC5.3のServerと一致した |
 | Range（TCAM） | RC5より前のServerで64件を確認。RC5以降では再試験していない（NOT RUN）。Hostでの比較は上と同じ |
-| tag `rc5.4`のcommitから作り直したbinary | 実機では未確認。検証に使ったbinaryとの差は、文書だけ（[RELEASE.md](RELEASE.md)） |
-| RC5.3、RC5.4での電源を入れ直した起動、自動load | 未確認。RC5.2では確認済み |
+| tag `rc5.5`のcommitから作り直したbinary | 実機では未確認。検証に使ったbinaryとの差は、文書だけ（[RELEASE.md](RELEASE.md)） |
+| 何もない状態からの`make runtime-build`を、依存sourceのnetwork取得まで含めて通しで実行すること | 未確認。Stage Aからの通しのbuild（取得済みのsourceを使用）と、network取得を使うServer以降のbuildは、別々に確認した |
+| 破損や権限の問題がある`~/p4fab-runtime`に対する`make runtime-install`の拒否 | Hostの模擬環境だけで確認。実機では、同じpackage IDで内容が違う場合だけを確認 |
+| RC5.3、RC5.4、RC5.5での電源を入れ直した起動、自動load | 未確認。RC5.2では確認済み |
 | 自動更新を有効にした長期運用 | 未確認 |
 | DFX | RC5.xの検証範囲外 |
 
@@ -70,6 +73,9 @@ packageの中の`p4fab-load`と`load.sh`を直接実行すると、合わないF
 - FPGAの内容は再起動で消える。毎回標準手順で導入するか、自動loadを有効にする（`RUNTIME.md`）。
 - **FPGAをloadする前に、`audit.sh`、`p4fab-stats`、PL addressへの`devmem`を実行しないこと。** bus errorになる。
 - `ethtool eth0`／`eth1`は`No data available`を返す。linkはcarrierと`operstate`で確認する。
-- 標準installのstaging directoryは自動では消えない。
+- 標準installのたびに、KR260の`/tmp`にstaging directoryが残る（実測で約87 MB。大半はServerのbinary）。`~/p4fab-runtime/servers/`にも、SHA-256の違うServerごとに約87 MB増える。Serverは、buildする場所やdriverが変わるとSHA-256が変わる。自動では消えないので、繰り返しinstallするときは`df -h /tmp "$HOME"`で空きを確かめる。
+  - 消してよいのは、**installが成功した後の、自分が作ったstaging directoryだけ**である。installの表示の`target=`の後ろにあるpathと一致することを確かめる。
+  - `~/p4fab-runtime`の中は、稼働中のもの（`current`が指すpackageと、そのServer、YAML）、戻すときに使うもの、自動loadで使うものを消さない。区別がつかなければ、何も消さない。
+- TargetConfigは、内容が同じでも、生成のたびに`ActionList`のkey順が変わることがある。そのときはpackage IDも変わる。完成品を再利用する間は変わらない（[RELEASE.md](RELEASE.md)「identityと機能の同一性」）。
 - Generation IDは手動の値で、P4 source固有のIDではない。packageの区別にはpackage IDを使う。
 - JTAGによる内部波形の観測はできない（ILAは入っていない）。

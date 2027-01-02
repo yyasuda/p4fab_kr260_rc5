@@ -1,15 +1,15 @@
-# P4Fab KR260 RC5.4 source-first release guide
+# P4Fab KR260 RC5.5 source-first release guide
 
-RC5.4は**非DFX版**である。sourceだけを配布し、FPGA、P4Runtime Server、Linux platformは利用者が自分の環境で作る。変更点は[docs/RELEASE_NOTES_RC5.4.md](docs/RELEASE_NOTES_RC5.4.md)にある。
+RC5.5は**非DFX版**である。sourceだけを配布し、FPGA、P4Runtime Server、Linux platformは利用者が自分の環境で作る。変更点は[docs/RELEASE_NOTES_RC5.5.md](docs/RELEASE_NOTES_RC5.5.md)にある。
 
 ## 2つのrepositoryとtag
 
 | 段階 | Repository | Tag |
 |---|---|---|
 | 1 | `p4fab_kr260_rc5_platform`（Linux platform） | `rc5.2` |
-| 2 | `p4fab_kr260_rc5`（FPGA、P4、P4Runtime Server。このrepository） | `rc5.4` |
+| 2 | `p4fab_kr260_rc5`（FPGA、P4、P4Runtime Server。このrepository） | `rc5.5` |
 
-**2つのtagは違う。** RC5.3とRC5.4で変わったのは2段階目だけで、1段階目はRC5.2のものをそのまま使う。1段階目の手順書に、2段階目を`--branch rc5.2`で取得するcommandがあれば、`rc5.4`に読み替える。
+**2つのtagは違う。** RC5.3、RC5.4、RC5.5で変わったのは2段階目だけで、1段階目はRC5.2のものをそのまま使う。1段階目の手順書に、2段階目を`--branch rc5.2`で取得するcommandがあれば、`rc5.5`に読み替える。
 
 組合せは`config/platform-compatibility.env`に固定してあり、`scripts/check_platform_compatibility.sh <1段階目のrepository>`で確かめられる。最初から最後までの手順は、1段階目の`docs/INSTALL_NEW.md`（新規導入）と`docs/MIGRATE_FROM_RC51.md`（RC5.1からの移行）にある。
 
@@ -52,7 +52,19 @@ Release assetは添付しない。GitHubが自動生成するsource archiveに�
 
 ## Source commitと検証済みbinary
 
-RC5.4の変更はP4Runtime Serverだけである。
+RC5.5の変更は、Host側のbuildとinstallの操作（Makefile、設定、`scripts/`、試験、文書）だけである。
+
+| 対応 | commit |
+|---|---|
+| 実機で検証したsource | `f07eaad183df4236ba56d0cfa6b2b6c0ada73392`（このrepositoryの履歴にある） |
+| tag `rc5.5` | 上のcommitに、文書の変更だけを加えたもの |
+| tag `rc5.4`との差 | 追加: `make runtime-build`、`make runtime-install`とそのscript、Host試験1項目。変更: Makefile、`config/`の既定値と記入例、`make runtime`の古いpackageの扱い、文書。RTL、P4、Tcl、constraint、P4Runtime Server、`target/`、`runtime/`、既存の`scripts/install_*.sh`は同じ |
+
+検証に使ったFPGA、Server、packageは、[docs/validation/rc5.5/](docs/validation/rc5.5/README.md)にある。**tag `rc5.5`のcommitから、binaryを作り直した実機試験は行っていない。**
+
+### RC5.4から引き継ぐP4Runtime Server
+
+ServerのsourceはRC5.4と同じである。RC5.4の変更はP4Runtime Serverだけだった。
 
 | 対応 | commit |
 |---|---|
@@ -76,7 +88,7 @@ RC5.3の検証に使ったFPGA packageは、公開していない開発repositor
 
 RC5.3の検証で使ったP4Runtime Serverのbinary（patch 0001〜0027）とTargetConfigは、RC5.2の検証で使ったものと同じである。P4 source、P4Info、`main.json`も、RC5.2の検証で使ったものとbyte一致した。
 
-利用者がtag `rc5.4`から作ると、packageの`source_commit`は利用者がcloneしたcommitになり、上の値とは一致しない。
+利用者がtag `rc5.5`から作ると、packageの`source_commit`は利用者がcloneしたcommitになり、上の値とは一致しない。
 
 ## identityと機能の同一性
 
@@ -85,7 +97,7 @@ RC5.3の検証で使ったP4Runtime Serverのbinary（patch 0001〜0027）とTar
 | 値 | 変わる理由 |
 |---|---|
 | `source_commit`、`source_date_epoch` | buildしたcommitと日時 |
-| package ID | `main.json`が`main.p4`の絶対pathを含む |
+| package ID | `main.json`が`main.p4`の絶対pathを含む。TargetConfigのkey順（下記）でも変わる |
 | Server binary | build pathの埋込み（推定） |
 | `.bit`、XSA | 生成日時など |
 | TargetConfig | `ActionList`のkey順が実行ごとに変わり得る |
@@ -94,4 +106,4 @@ RC5.3の検証で使ったP4Runtime Serverのbinary（patch 0001〜0027）とTar
 
 ## Qualified scope
 
-結果は[docs/validation/rc5.4/](docs/validation/rc5.4/README.md)（Server）と[docs/validation/rc5.3/](docs/validation/rc5.3/README.md)（FPGA）、検証していない範囲は[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)にある。以前の版から引き継ぐ結果は[HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md)にある。
+結果は[docs/validation/rc5.5/](docs/validation/rc5.5/README.md)（buildとinstallの操作）、[docs/validation/rc5.4/](docs/validation/rc5.4/README.md)（Server）、[docs/validation/rc5.3/](docs/validation/rc5.3/README.md)（FPGA）、検証していない範囲は[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)にある。以前の版から引き継ぐ結果は[HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md)にある。

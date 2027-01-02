@@ -2,6 +2,10 @@
 
 判定はPASS、FAIL、INCONCLUSIVE、NOT RUNで記録する。**どれも代表条件での結果で、全機能の検証ではない。** 最大性能、長時間の負荷、最悪条件での無損失は評価していない。log、pcapなどの生の証跡は配布しない。
 
+## RC5.5（2027-01-02）
+
+環境、結果、成果物の識別値は[docs/validation/rc5.5/](docs/validation/rc5.5/README.md)にある。変わったのはbuildとinstallの操作だけで、`make runtime-build`の完成品を`make runtime-install`で導入し、代表的な機能を確認した。
+
 ## RC5.4（2027-01-01）
 
 環境、結果、成果物の識別値は[docs/validation/rc5.4/](docs/validation/rc5.4/README.md)にある。変わったのはP4Runtime Serverだけで、tableのないP4での動作と、標準のP4での既存機能の代表回帰を確認した。
@@ -12,7 +16,7 @@
 
 ## RC5.2（2026-12-28）
 
-Linux platformの導入、起動、自動load、rollbackは、この版で確認した。RC5.3とRC5.4は同じplatformを使う。
+Linux platformの導入、起動、自動load、rollbackは、この版で確認した。RC5.3、RC5.4、RC5.5は同じplatformを使う。
 
 環境、結果、成果物の識別値は[docs/validation/rc5.2/](docs/validation/rc5.2/README.md)、検証していない項目は[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)にある。
 

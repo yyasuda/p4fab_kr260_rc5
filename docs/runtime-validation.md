@@ -157,7 +157,7 @@ EtherType 0x88B5のframe:
 TinyBCAM driverのshadow stateはprocess-localで、`TargetInit()`は既存hardware entryから
 shadow stateを再構築しません。contextを失った場合のrecoveryは、標準installのやり直しです。
 
-## 実機確認済みpacket acceptance（2026-12-26。RC5.2と同じ`bit.bin`で確認。RC5.3以降の結果は[validation/rc5.3/](validation/rc5.3/README.md)と[validation/rc5.4/](validation/rc5.4/README.md)）
+## 実機確認済みpacket acceptance（2026-12-26。RC5.2と同じ`bit.bin`で確認。RC5.3以降の結果は[validation/rc5.3/](validation/rc5.3/README.md)、[validation/rc5.4/](validation/rc5.4/README.md)、[validation/rc5.5/](validation/rc5.5/README.md)）
 
 | 試験 | 設定 / 経路 | 結果 |
 | --- | --- | --- |

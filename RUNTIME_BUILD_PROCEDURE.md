@@ -1,4 +1,4 @@
-# Runtime標準手順（RC5.4、非DFX）
+# Runtime標準手順（RC5.5、非DFX）
 
 P4 sourceからKR260へのinstallまでの標準手順である。順序は次のとおり。
 
